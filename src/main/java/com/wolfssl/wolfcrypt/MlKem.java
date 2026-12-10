@@ -188,7 +188,13 @@ public class MlKem extends NativeStruct {
         synchronized (pointerLock) {
             /* Allocate native struct pointer from NativeStruct */
             initNativeStruct();
-            wc_mlkem_init(this.level);
+            try {
+                wc_mlkem_init(this.level);
+            }
+            catch (Throwable e) {
+                super.releaseNativeStruct();
+                throw e;
+            }
         }
 
         state = WolfCryptState.INITIALIZED;
