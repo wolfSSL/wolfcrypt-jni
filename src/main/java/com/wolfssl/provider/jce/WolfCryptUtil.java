@@ -539,16 +539,7 @@ public class WolfCryptUtil {
                 continue;
             }
 
-            /* Skip key-size constraints such as "RSA keySize < 1024". Those
-             * are size limits enforced by isKeyAllowed(), not signature name
-             * disables. */
-            if (disabled.toLowerCase(Locale.ROOT).contains("keysize")) {
-                continue;
-            }
-
-            /* For CertPath callers, skip entries scoped to usage contexts
-             * that never apply there (ex: "SHA1 jdkCA & usage TLSServer") */
-            if (certPathContext && !disabledEntryAppliesToCertPath(disabled)) {
+            if (!nameEntryApplies(disabled, certPathContext)) {
                 continue;
             }
 
@@ -664,6 +655,29 @@ public class WolfCryptUtil {
         }
 
         return tokens[0].trim();
+    }
+
+    /**
+     * Check if a disabled-algorithms entry can disable an algorithm by name.
+     *
+     * Returns false for key-size entries (ex: {@code RSA keySize < 1024}),
+     * which isKeyAllowed() enforces separately. In CertPath context, also
+     * returns false for entries limited to usages that never apply there
+     * (ex: "SHA1 jdkCA &amp; usage TLSServer").
+     *
+     * @param entry a single disabled-algorithms list entry
+     * @param certPathContext true when checking for CertPath validation
+     *
+     * @return true if the entry can disable an algorithm by name
+     */
+    private static boolean nameEntryApplies(String entry,
+        boolean certPathContext) {
+
+        if (entry.toLowerCase(Locale.ROOT).contains("keysize")) {
+            return false;
+        }
+
+        return !certPathContext || disabledEntryAppliesToCertPath(entry);
     }
 
     /**
@@ -1041,7 +1055,9 @@ public class WolfCryptUtil {
      * against minimum size constraints from the security property. ML-DSA
      * and SLH-DSA keys have fixed parameter sets rather than key sizes,
      * and are checked by family and parameter set name (ex: "ML-DSA",
-     * "ML-DSA-44").
+     * "ML-DSA-44"). If the property disables a specific parameter set, a key
+     * from another provider is translated through wolfJCE to find its
+     * parameter set. The key is rejected if translation fails.
      *
      * @param key PublicKey to check
      * @param propertyName Security property name to check constraints from
@@ -1170,6 +1186,25 @@ public class WolfCryptUtil {
                     ((WolfCryptSlhDsaPublicKey)key).getParam()),
                 propertyName, certPathContext);
         }
+        else if (isPQAlgorithmOfFamily(algorithm, "ML-DSA") ||
+                 isPQAlgorithmOfFamily(algorithm, "SLH-DSA")) {
+            /* Key from other provider. Resolve the parameter set through
+             * wolfJCE only when an entry names one, failing closed if it
+             * cannot be translated. */
+            String family = isPQAlgorithmOfFamily(algorithm, "ML-DSA") ?
+                "ML-DSA" : "SLH-DSA";
+            if (isAlgorithmDisabled(algorithm, propertyName, certPathContext)) {
+                return false;
+            }
+            if (!hasPQParamSetEntry(family, propertyName, certPathContext)) {
+                return true;
+            }
+            PublicKey translated = translatePQPublicKey(key, family);
+            if (translated == null) {
+                return false;
+            }
+            return isKeyAllowed(translated, propertyName, certPathContext);
+        }
         else {
             /* Unsupported key type, check if algorithm itself is disabled */
             return !isAlgorithmDisabled(algorithm, propertyName,
@@ -1230,6 +1265,93 @@ public class WolfCryptUtil {
             /* Unable to translate key, curve name unknown. */
             log("Unable to resolve EC curve name for disabled algo check:" +
                 e.getMessage());
+        }
+
+        return null;
+    }
+
+    /**
+     * Check if an algorithm name is the family name or a parameter set name
+     * of a PQ family (ex: "ML-DSA" or "ML-DSA-44" for family "ML-DSA").
+     *
+     * @param name algorithm name to check, may be null
+     * @param family PQ family name
+     *
+     * @return true if name belongs to the family, false otherwise
+     */
+    private static boolean isPQAlgorithmOfFamily(String name, String family) {
+
+        String prefix = family + "-";
+
+        if (name == null) {
+            return false;
+        }
+
+        return name.equalsIgnoreCase(family) ||
+            name.regionMatches(true, 0, prefix, 0, prefix.length());
+    }
+
+    /**
+     * Check if a disabled algorithms property has an entry naming a
+     * parameter set of a PQ family (ex: "ML-DSA-44" for "ML-DSA").
+     *
+     * @param family PQ family name
+     * @param propertyName Security property name to check
+     * @param certPathContext true when checking for CertPath validation
+     *
+     * @return true if such an entry exists, false otherwise
+     */
+    private static boolean hasPQParamSetEntry(String family,
+        String propertyName, boolean certPathContext) {
+
+        String prefix = family + "-";
+
+        for (String disabled : getExpandedDisabledEntries(propertyName)) {
+            String name = extractDisabledAlgorithmName(disabled);
+            if (name == null ||
+                !name.regionMatches(true, 0, prefix, 0, prefix.length())) {
+                continue;
+            }
+            if (nameEntryApplies(disabled, certPathContext)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Translate an ML-DSA or SLH-DSA public key from another provider
+     * through the matching wolfJCE KeyFactory to resolve its parameter set.
+     *
+     * @param key ML-DSA or SLH-DSA public key from other provider
+     * @param family PQ family of the key, "ML-DSA" or "SLH-DSA"
+     *
+     * @return translated wolfJCE public key, or null if the key could not
+     *         be translated
+     */
+    private static PublicKey translatePQPublicKey(PublicKey key,
+        String family) {
+
+        Key translated = null;
+
+        try {
+            if ("ML-DSA".equals(family)) {
+                translated =
+                    new WolfCryptMlDsaKeyFactory().engineTranslateKey(key);
+            }
+            else if ("SLH-DSA".equals(family)) {
+                translated =
+                    new WolfCryptSlhDsaKeyFactory().engineTranslateKey(key);
+            }
+        } catch (Exception e) {
+            log("Unable to resolve PQ parameter set for disabled algo check:" +
+                e.getMessage());
+        }
+
+        if ((translated instanceof WolfCryptMlDsaPublicKey) ||
+            (translated instanceof WolfCryptSlhDsaPublicKey)) {
+            return (PublicKey)translated;
         }
 
         return null;

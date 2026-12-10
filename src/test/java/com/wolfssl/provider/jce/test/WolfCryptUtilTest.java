@@ -1060,6 +1060,142 @@ public class WolfCryptUtilTest {
         }
     }
 
+    /* Wrap an X.509 encoding in a non-wolfJCE PublicKey reporting alg */
+    private static PublicKey foreignPublicKey(final String alg,
+        final byte[] enc) {
+
+        return new PublicKey() {
+            public String getAlgorithm() { return alg; }
+            public String getFormat() { return "X.509"; }
+            public byte[] getEncoded() { return enc.clone(); }
+        };
+    }
+
+    private static byte[] wolfPublicKeyEncoding(String alg) throws Exception {
+
+        return KeyPairGenerator.getInstance(alg, "wolfJCE")
+            .generateKeyPair().getPublic().getEncoded();
+    }
+
+    @Test
+    public void testIsKeyAllowedForeignPQKeys() throws Exception {
+
+        String prop = "jdk.certpath.disabledAlgorithms";
+        String origProperty = Security.getProperty(prop);
+        byte[] mlDsa44 = null;
+        byte[] mlDsa65 = null;
+        byte[] slhDsa = null;
+
+        try {
+            mlDsa44 = wolfPublicKeyEncoding("ML-DSA-44");
+            mlDsa65 = wolfPublicKeyEncoding("ML-DSA-65");
+        } catch (NoSuchAlgorithmException e) {
+            /* ML-DSA not compiled into native wolfSSL */
+            mlDsa44 = null;
+        }
+
+        try {
+            slhDsa = wolfPublicKeyEncoding("SLH-DSA-SHA2-128s");
+        } catch (NoSuchAlgorithmException e) {
+            /* SLH-DSA-SHA2-128s not compiled into native wolfSSL */
+        }
+
+        if (mlDsa44 == null && slhDsa == null) {
+            /* skip, no PQ support in native library */
+            return;
+        }
+
+        try {
+            if (mlDsa44 != null) {
+                Security.setProperty(prop, "ML-DSA-44");
+                assertFalse("parameter set entry should block foreign key",
+                    WolfCryptUtil.isKeyAllowed(
+                        foreignPublicKey("ML-DSA", mlDsa44), prop));
+                assertFalse("parameter set entry should block for CertPath",
+                    WolfCryptUtil.isKeyAllowedForCertPath(
+                        foreignPublicKey("ML-DSA", mlDsa44), prop));
+                assertFalse("parameter set entry should block named key",
+                    WolfCryptUtil.isKeyAllowed(
+                        foreignPublicKey("ML-DSA-44", mlDsa44), prop));
+                assertFalse("parameter set entry should block mislabeled key",
+                    WolfCryptUtil.isKeyAllowed(
+                        foreignPublicKey("ML-DSA-65", mlDsa44), prop));
+                assertTrue("different parameter set should not block key",
+                    WolfCryptUtil.isKeyAllowed(
+                        foreignPublicKey("ML-DSA", mlDsa65), prop));
+
+                Security.setProperty(prop, "ML-DSA-65");
+                assertTrue("different parameter set should not block key",
+                    WolfCryptUtil.isKeyAllowed(
+                        foreignPublicKey("ML-DSA-44", mlDsa44), prop));
+
+                Security.setProperty(prop, "ML-DSA-44 usage TLSServer");
+                assertTrue("usage scoped entry should not block for CertPath",
+                    WolfCryptUtil.isKeyAllowedForCertPath(
+                        foreignPublicKey("ML-DSA", mlDsa44), prop));
+                assertFalse("usage scoped entry should block outside CertPath",
+                    WolfCryptUtil.isKeyAllowed(
+                        foreignPublicKey("ML-DSA", mlDsa44), prop));
+
+                Security.setProperty(prop, "ML-DSA");
+                assertFalse("family entry should block foreign key",
+                    WolfCryptUtil.isKeyAllowed(
+                        foreignPublicKey("ML-DSA", mlDsa44), prop));
+            }
+
+            if (slhDsa != null) {
+                Security.setProperty(prop, "SLH-DSA-SHA2-128s");
+                assertFalse("parameter set entry should block foreign key",
+                    WolfCryptUtil.isKeyAllowed(
+                        foreignPublicKey("SLH-DSA", slhDsa), prop));
+                assertFalse("parameter set entry should block named key",
+                    WolfCryptUtil.isKeyAllowed(
+                        foreignPublicKey("SLH-DSA-SHA2-128s", slhDsa), prop));
+
+                Security.setProperty(prop, "SLH-DSA-SHAKE-128s");
+                assertTrue("different parameter set should not block key",
+                    WolfCryptUtil.isKeyAllowed(
+                        foreignPublicKey("SLH-DSA", slhDsa), prop));
+                assertTrue("different parameter set should not block key",
+                    WolfCryptUtil.isKeyAllowed(
+                        foreignPublicKey("SLH-DSA-SHA2-128s", slhDsa), prop));
+
+                Security.setProperty(prop, "SLH-DSA");
+                assertFalse("family entry should block foreign key",
+                    WolfCryptUtil.isKeyAllowed(
+                        foreignPublicKey("SLH-DSA", slhDsa), prop));
+            }
+
+            PublicKey unparsable =
+                foreignPublicKey("ML-DSA", new byte[] { 0x30, 0x00 });
+            Security.setProperty(prop, "MD2");
+            assertTrue("untranslatable key should pass with no PQ entries",
+                WolfCryptUtil.isKeyAllowed(unparsable, prop));
+            Security.setProperty(prop, "ML-DSA-44");
+            assertFalse("untranslatable key should fail with a PQ entry",
+                WolfCryptUtil.isKeyAllowed(unparsable, prop));
+            Security.setProperty(prop, "ML-DSA-44 usage TLSServer");
+            assertTrue("usage scoped entry should not apply to CertPath",
+                WolfCryptUtil.isKeyAllowedForCertPath(unparsable, prop));
+            Security.setProperty(prop, "ML-DSA");
+            assertFalse("family entry should block untranslatable key",
+                WolfCryptUtil.isKeyAllowed(unparsable, prop));
+            Security.setProperty(prop, "ML-DSA-44 keySize < 1");
+            assertTrue("keySize entry should not trigger translation",
+                WolfCryptUtil.isKeyAllowed(unparsable, prop));
+            Security.setProperty(prop, "SLH-DSA-SHA2-128s");
+            assertTrue("other family entry should not trigger translation",
+                WolfCryptUtil.isKeyAllowed(unparsable, prop));
+
+        } finally {
+            if (origProperty != null) {
+                Security.setProperty(prop, origProperty);
+            } else {
+                Security.setProperty(prop, "");
+            }
+        }
+    }
+
     @Test
     public void testIsKeyAllowedDHKeySize() throws Exception {
 
