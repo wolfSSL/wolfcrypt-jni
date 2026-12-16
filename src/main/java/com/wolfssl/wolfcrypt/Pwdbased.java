@@ -27,11 +27,10 @@ package com.wolfssl.wolfcrypt;
  *
  * @author wolfSSL
  */
-public class Pwdbased {
+public class Pwdbased extends WolfObject {
 
-    static native byte[] wc_PKCS12_PBKDF(byte[] passwd, int pLen,
-        byte[] salt, int sLen, int iterations, int kLen, int typeH,
-        int id);
+    static native byte[] wc_PKCS12_PBKDF(byte[] passwd, int pLen, byte[] salt,
+        int sLen, int iterations, int kLen, int typeH, int id);
     static native byte[] wc_PBKDF2(byte[] passwd, int pLen, byte[] salt,
         int sLen, int iterations, int kLen, int hashType);
 
@@ -72,7 +71,7 @@ public class Pwdbased {
      *
      * @throws WolfCryptException on native wolfCrypt error
      */
-    public static synchronized byte[] PKCS12_PBKDF(byte[] passwd, byte[] salt,
+    public static byte[] PKCS12_PBKDF(byte[] passwd, byte[] salt,
         int iterations, int kLen, int typeH, int id) throws WolfCryptException {
 
         /* Throws WolfCryptException with error on failure */
@@ -109,7 +108,7 @@ public class Pwdbased {
      * @throws IllegalArgumentException on invalid arguments
      * @throws WolfCryptException on native wolfCrypt error
      */
-    public static synchronized byte[] PBKDF2(byte[] passwd, byte[] salt,
+    public static byte[] PBKDF2(byte[] passwd, byte[] salt,
         int iterations, int kLen, int hashType) throws WolfCryptException {
 
         int passLen = 0;
