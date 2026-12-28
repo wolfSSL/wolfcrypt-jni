@@ -488,15 +488,26 @@ public class WolfCryptUtil {
         int depth = 0;
 
         do {
+            int len;
             int tag = in.readUnsignedByte();
-            int len = readBerLength(in);
 
-            if ((tag & 0x1F) == 0x1F) {
-                throw new IOException("Multiple octet tag not in PKCS12");
-            }
             if (first == -1) {
                 first = tag;
             }
+            if (tag == 0) {
+                /* End-of-contents closes the innermost indefinite length, and
+                 * has to be two zero octets (X.690 section 8.1.5) */
+                if (in.readUnsignedByte() != 0) {
+                    throw new IOException("Invalid end-of-contents");
+                }
+                depth--;
+                continue;
+            }
+            if ((tag & 0x1F) == 0x1F) {
+                throw new IOException("Multiple octet tag not in PKCS12");
+            }
+
+            len = readBerLength(in);
             if (len == BER_INDEFINITE) {
                 if ((tag & 0x20) == 0) {
                     throw new IOException("Primitive with indefinite length");
@@ -504,9 +515,6 @@ public class WolfCryptUtil {
                 depth++;
             } else if (in.skipBytes(len) != len) {
                 throw new EOFException("BER element is truncated");
-            } else if (tag == 0 && len == 0) {
-                /* End-of-contents closes the innermost indefinite length */
-                depth--;
             }
         } while (depth > 0);
 

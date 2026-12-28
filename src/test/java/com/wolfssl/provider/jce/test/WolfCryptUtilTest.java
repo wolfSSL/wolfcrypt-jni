@@ -38,6 +38,7 @@ import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.File;
+import java.lang.reflect.Method;
 import java.math.BigInteger;
 import java.security.Security;
 import java.util.Arrays;
@@ -805,6 +806,25 @@ public class WolfCryptUtilTest {
         return out.toByteArray();
     }
 
+    /**
+     * Insert octets into an encoding.
+     *
+     * @param in encoding to copy
+     * @param off offset to insert at
+     * @param hex octets to insert, as a hex string
+     * @return copy of the encoding with the octets inserted
+     */
+    private static byte[] insertOctets(byte[] in, int off, String hex) {
+
+        byte[] add = Util.h2b(hex);
+        byte[] out = Arrays.copyOf(in, in.length + add.length);
+
+        System.arraycopy(add, 0, out, off, add.length);
+        System.arraycopy(in, off, out, off + add.length, in.length - off);
+
+        return out;
+    }
+
     /** Test key "client" written by keytool with 3DES and a SHA-1 MAC,
      * Android 11 can not read the PBES2 examples/certs/client.p12 */
     private static final String P12_KEY_ENTRY =
@@ -885,6 +905,23 @@ public class WolfCryptUtilTest {
     }
 
     /**
+     * Call the private integrity data check of the conversion. A provider may
+     * refuse to load a malformed KeyStore, which hides the result.
+     *
+     * @param p12 encoded KeyStore
+     * @return true if the KeyStore has integrity data
+     * @throws Exception if the method can not be called
+     */
+    private static boolean hasIntegrityCheck(byte[] p12) throws Exception {
+
+        Method method = WolfCryptUtil.class.getDeclaredMethod(
+            "hasIntegrityCheck", InputStream.class);
+        method.setAccessible(true);
+
+        return (Boolean)method.invoke(null, new ByteArrayInputStream(p12));
+    }
+
+    /**
      * Test that a key entry is converted from a PKCS12 KeyStore that has a
      * MAC, for definite and indefinite length encodings.
      */
@@ -937,6 +974,22 @@ public class WolfCryptUtilTest {
         bad = Arrays.copyOf(bad, bad.length + 2);
         bad[bad.length - 2] = 0x30;
         assertNotConverted("trailing SEQUENCE", bad);
+
+        /* Only two zero octets end an indefinite length. The KeyStore ends
+         * with those of the authSafe content, authSafe and the PFX. */
+        assertTrue("KeyStore has a MAC", hasIntegrityCheck(p12Bytes));
+        bad = reencodeP12(p12Bytes, false, null, true, true);
+        for (String zero : new String[] { "008100", "00820000" }) {
+            byte[][] stores = {
+                insertOctets(bad, bad.length - 4, zero + "3000"),
+                insertOctets(bad, bad.length - 6, zero + zero + "3000")
+            };
+            for (byte[] p12 : stores) {
+                assertFalse("long form zero length: " + zero,
+                    hasIntegrityCheck(p12));
+                assertNotConverted("long form zero length: " + zero, p12);
+            }
+        }
 
         /* MacData with a changed digest, last octet of DigestInfo */
         bad = p12Bytes.clone();
