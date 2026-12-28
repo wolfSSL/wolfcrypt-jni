@@ -23,6 +23,8 @@ package com.wolfssl.provider.jce;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.lang.reflect.Constructor;
@@ -75,6 +77,15 @@ public class WolfCryptUtil {
      */
     private static final int KEYSTORE_CHUNK_SIZE = 4 * 1024;
 
+    /** First four octets of a JKS KeyStore */
+    private static final int JKS_MAGIC = 0xFEEDFEED;
+
+    /** ASN.1 SEQUENCE tag */
+    private static final int ASN_SEQUENCE = 0x30;
+
+    /** Returned by readBerLength() for the indefinite length form */
+    private static final int BER_INDEFINITE = -1;
+
     /**
      * Internal method for logging output.
      *
@@ -94,6 +105,11 @@ public class WolfCryptUtil {
      * the input is already WKS. The input stream is read to the end but not
      * closed, and the returned stream is always a new InputStream.
      *
+     * The conversion fails, regardless of failOnInsertErrors, if a key entry
+     * is loaded from a PKCS12 KeyStore that has no MAC. A PKCS12 KeyStore that
+     * holds only certificates may lack a MAC, and the conversion then has no
+     * source MAC to check.
+     *
      * @param stream Input stream containing a WKS, JKS, or PKCS12 KeyStore
      * @param oldPassword Password used to decrypt KeyStore entries.
      * @param newPassword Password used to encrypt KeyStore entries. When used
@@ -106,7 +122,8 @@ public class WolfCryptUtil {
      *         entries can fail to insert into WKS KeyStore due to FIPS
      *         restrictions on the algorithms used.
      * @return InputStream containing the newly created WKS KeyStore
-     * @throws IOException If an I/O error occurs
+     * @throws IOException If an I/O error occurs, or if a key entry is loaded
+     *         from a PKCS12 KeyStore that has no MAC
      * @throws NoSuchProviderException If required security providers are not
      *         available or if reflection operations fail when accessing the
      *         original KeyStore implementations
@@ -119,6 +136,7 @@ public class WolfCryptUtil {
         boolean mapPkcs12ToWks = false;
         boolean wksFound = false;
         boolean jksFound = false;
+        boolean convertKeyEntries = false;
         KeyStore sourceStore = null;
         IOException passwordError = null;
 
@@ -195,6 +213,10 @@ public class WolfCryptUtil {
             } finally {
                 stream.reset();
             }
+
+            /* WKS is exempt from the PKCS12 MAC requirement. Check before the
+             * JKS type is tried, since that can also load PKCS12. */
+            convertKeyEntries = wksFound || hasIntegrityCheck(stream);
 
             /* Try JKS */
             if (!wksFound) {
@@ -283,6 +305,12 @@ public class WolfCryptUtil {
                 String alias = aliases.nextElement();
 
                 if (sourceStore.isKeyEntry(alias)) {
+                    if (!convertKeyEntries) {
+                        throw new IOException(
+                            "PKCS12 KeyStore has no MAC or is malformed, " +
+                            "not converting key entry: " + alias);
+                    }
+
                     /* Handle key entries (may include a certificate chain) */
                     try {
                         Key key = sourceStore.getKey(alias, oldPassword);
@@ -349,6 +377,148 @@ public class WolfCryptUtil {
         }
 
         return null;
+    }
+
+    /**
+     * Check if a JKS or PKCS12 KeyStore has data for the password based
+     * integrity check done by KeyStore.load().
+     *
+     * JKS always has it. PKCS12 MacData is optional (RFC 7292 section 4), and
+     * load() skips the check without an error if MacData is absent.
+     *
+     * @param stream marked stream holding the KeyStore, reset before return
+     *
+     * @return true if the KeyStore has integrity data, false if it does not or
+     *         if the encoding is not recognized
+     * @throws IOException if stream can not be reset
+     */
+    private static boolean hasIntegrityCheck(InputStream stream)
+        throws IOException {
+
+        int pfxLen;
+        int trailing = 0;
+        DataInputStream in = new DataInputStream(stream);
+
+        try {
+            if (in.readInt() == JKS_MAGIC) {
+                return true;
+            }
+            stream.reset();
+
+            if (in.readUnsignedByte() != ASN_SEQUENCE) {
+                return false;
+            }
+            pfxLen = readBerLength(in);
+            if (pfxLen != BER_INDEFINITE) {
+                /* load() ignores octets after the PFX */
+                trailing = in.available() - pfxLen;
+            }
+
+            /* Skip version and authSafe, MacData is next if present. It must
+             * be the last field, some providers ignore it otherwise. */
+            skipBerElement(in);
+            skipBerElement(in);
+            if (in.available() == trailing ||
+                skipBerElement(in) != ASN_SEQUENCE) {
+                return false;
+            }
+            if (pfxLen == BER_INDEFINITE) {
+                /* End-of-contents octets */
+                return in.readUnsignedShort() == 0;
+            }
+
+            return in.available() == trailing;
+
+        } catch (IOException e) {
+            log("Unable to parse PKCS12 encoding: " + e.getMessage());
+            return false;
+
+        } finally {
+            stream.reset();
+        }
+    }
+
+    /**
+     * Read a BER length.
+     *
+     * @param in stream positioned after a tag
+     *
+     * @return length, or BER_INDEFINITE for the indefinite form
+     * @throws IOException on end of stream, a reserved length or a length
+     *         over 31 bits
+     */
+    private static int readBerLength(DataInputStream in) throws IOException {
+
+        int len = in.readUnsignedByte();
+        int count = len & 0x7F;
+
+        if (len < 0x80) {
+            return len;
+        }
+        if (len == 0x80) {
+            return BER_INDEFINITE;
+        }
+        if (len == 0xFF) {
+            throw new IOException("Reserved BER length");
+        }
+
+        /* BER allows leading zero octets, so check the value not the count */
+        len = 0;
+        while (count-- > 0) {
+            if (len > (Integer.MAX_VALUE >> 8)) {
+                throw new IOException("BER length too large");
+            }
+            len = (len << 8) | in.readUnsignedByte();
+        }
+
+        return len;
+    }
+
+    /**
+     * Skip one BER element, including all nested elements.
+     *
+     * @param in stream positioned at a tag
+     *
+     * @return tag of the skipped element
+     * @throws IOException on end of stream, invalid length or unexpected tag
+     */
+    private static int skipBerElement(DataInputStream in) throws IOException {
+
+        int first = -1;
+        int depth = 0;
+
+        do {
+            int len;
+            int tag = in.readUnsignedByte();
+
+            if (first == -1) {
+                first = tag;
+            }
+            if (tag == 0) {
+                /* End-of-contents closes the innermost indefinite length, and
+                 * has to be two zero octets (X.690 section 8.1.5) */
+                if (in.readUnsignedByte() != 0) {
+                    throw new IOException("Invalid end-of-contents");
+                }
+                depth--;
+                continue;
+            }
+            if ((tag & 0x1F) == 0x1F) {
+                throw new IOException("Multiple octet tag not in PKCS12");
+            }
+
+            len = readBerLength(in);
+            if (len == BER_INDEFINITE) {
+                if ((tag & 0x20) == 0) {
+                    throw new IOException("Primitive with indefinite length");
+                }
+                depth++;
+            } else if (in.skipBytes(len) != len) {
+                throw new EOFException("BER element is truncated");
+            }
+        } while (depth > 0);
+
+        return first;
     }
 
     /**

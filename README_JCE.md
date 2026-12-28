@@ -785,6 +785,11 @@ conversion appropriately. It supports the following features:
 - Efficient handling of WKS input (returns same stream)
 - Proper stream handling with mark/reset support for large KeyStores
 
+The conversion fails with an `IOException` if a key entry is loaded from a
+PKCS12 KeyStore that has no MAC. A PKCS12 KeyStore that holds only certificates,
+such as the `cacerts` file of recent JDKs, may lack a MAC, and the conversion
+then has no source MAC to check. The WKS KeyStore always gets its own HMAC.
+
 **FIPS NOTE:** This utility method will call Sun provider code for JKS
 and PKCS12. This means that if using wolfCrypt FIPS, these calls will make
 calls into non-FIPS compliant cryptography for the conversion. Please take
