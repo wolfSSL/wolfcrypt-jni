@@ -57,7 +57,9 @@ import com.wolfssl.provider.jce.WolfCryptProvider;
 import com.wolfssl.provider.jce.WolfCryptUtil;
 import com.wolfssl.provider.jce.WolfCryptECParameterSpec;
 import com.wolfssl.wolfcrypt.Fips;
+import com.wolfssl.wolfcrypt.FeatureDetect;
 import com.wolfssl.wolfcrypt.test.TimedTestWatcher;
+import com.wolfssl.wolfcrypt.test.Util;
 
 /**
  * Test suite for WolfCryptUtils.convertKeyStoreToWKS method.
@@ -687,6 +689,303 @@ public class WolfCryptUtilTest {
             wksStore.isKeyEntry("client"));
         assertNotNull("RSA private key should exist",
             wksStore.getKey("client", PASSWORD));
+    }
+
+    /**
+     * Return the offset after the DER header at the given offset.
+     *
+     * @param der DER encoding
+     * @param off offset of a tag with a definite length
+     * @return offset of the first content octet
+     */
+    private static int derContentOffset(byte[] der, int off) {
+
+        int len = der[off + 1] & 0xFF;
+
+        return off + 2 + ((len > 0x80) ? (len - 0x80) : 0);
+    }
+
+    /**
+     * Return the content length from the DER header at the given offset.
+     *
+     * @param der DER encoding
+     * @param off offset of a tag with a definite length
+     * @return content length
+     */
+    private static int derContentLength(byte[] der, int off) {
+
+        int len = der[off + 1] & 0xFF;
+        int end = derContentOffset(der, off);
+
+        if (len > 0x80) {
+            len = 0;
+            for (int i = off + 2; i < end; i++) {
+                len = (len << 8) | (der[i] & 0xFF);
+            }
+        }
+
+        return len;
+    }
+
+    /**
+     * Return the offset of a field in the outer SEQUENCE, in the order
+     * version, authSafe, MacData.
+     *
+     * @param p12 DER encoded PKCS12 KeyStore
+     * @param index zero based index of the field
+     * @return offset of the field tag
+     */
+    private static int pfxFieldOffset(byte[] p12, int index) {
+
+        int off = derContentOffset(p12, 0);
+
+        for (int i = 0; i < index; i++) {
+            off = derContentOffset(p12, off) + derContentLength(p12, off);
+        }
+
+        return off;
+    }
+
+    /**
+     * Re-encode the outer elements of a PKCS12 KeyStore. The octets covered by
+     * the MAC are not changed.
+     *
+     * @param p12 DER encoded PKCS12 KeyStore
+     * @param keepMac true to keep MacData, false to leave it out
+     * @param extra encoding to add as the last field, or null
+     * @param outer true to use a BER indefinite length for the outer SEQUENCE
+     * @param nested true to use BER indefinite lengths for authSafe and the
+     *        authSafe content
+     * @return re-encoded PKCS12 KeyStore
+     * @throws Exception on error writing the encoding
+     */
+    private static byte[] reencodeP12(byte[] p12, boolean keepMac,
+        byte[] extra, boolean outer, boolean nested) throws Exception {
+
+        int start = derContentOffset(p12, 0);
+        int end = start + derContentLength(p12, 0);
+        int safe = pfxFieldOffset(p12, 1);
+        int mac = pfxFieldOffset(p12, 2);
+        int oid = derContentOffset(p12, safe);
+        int content = derContentOffset(p12, oid) + derContentLength(p12, oid);
+        int octets = derContentOffset(p12, content);
+        ByteArrayOutputStream body = new ByteArrayOutputStream();
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+
+        assertTrue("PKCS12 fixture should have MacData", mac < end);
+
+        body.write(p12, start, safe - start);
+        if (nested) {
+            body.write(new byte[] { 0x30, (byte)0x80 });
+            body.write(p12, oid, content - oid);
+            body.write(new byte[] { (byte)0xA0, (byte)0x80 });
+            body.write(p12, octets, mac - octets);
+            body.write(new byte[4]);
+        } else {
+            body.write(p12, safe, mac - safe);
+        }
+        if (keepMac) {
+            body.write(p12, mac, end - mac);
+        }
+        if (extra != null) {
+            body.write(extra);
+        }
+
+        if (outer) {
+            out.write(new byte[] { 0x30, (byte)0x80 });
+            body.write(new byte[2]);
+        } else {
+            assertTrue("PKCS12 fixture should need a two octet length",
+                body.size() > 0xFF && body.size() <= 0xFFFF);
+            out.write(new byte[] { 0x30, (byte)0x82,
+                (byte)(body.size() >> 8), (byte)body.size() });
+        }
+        body.writeTo(out);
+
+        return out.toByteArray();
+    }
+
+    /** Test key "client" written by keytool with 3DES and a SHA-1 MAC,
+     * Android 11 can not read the PBES2 examples/certs/client.p12 */
+    private static final String P12_KEY_ENTRY =
+        "30820313020103308202cd06092a864886f70d010701a08202be048202ba" +
+        "308202b63081de06092a864886f70d010701a081d00481cd3081ca3081c7" +
+        "060b2a864886f70d010c0a0102a07630743028060a2a864886f70d010c01" +
+        "03301a0414ec15f86d015c619f82779a447ad4038bbd715d450202080004" +
+        "4896cec140f9203dabc10f7f92240616c917dfe5a951903cc4eedfb30ee6" +
+        "52c152199c3a774a3f1ad23760aa42ca32dc51ece8a6647c77523fa088c8" +
+        "4424f6d1b71a9f4abbdd3a2a803140301b06092a864886f70d010914310e" +
+        "1e0c0063006c00690065006e0074302106092a864886f70d010915311404" +
+        "1254696d652031373938343834373634313937308201d106092a864886f7" +
+        "0d010701a08201c2048201be308201ba308201b6060b2a864886f70d010c" +
+        "0a0103a08201633082015f060a2a864886f70d01091601a082014f048201" +
+        "4b308201473081eea003020102020900b3c23888c3574d58300a06082a86" +
+        "48ce3d0403023017311530130603550403130c776f6c664a434520546573" +
+        "743020170d3236313232383139303630345a180f32313236313230343139" +
+        "303630345a3017311530130603550403130c776f6c664a43452054657374" +
+        "3059301306072a8648ce3d020106082a8648ce3d03010703420004115a1e" +
+        "e04a7fb04c9e24db02f013bfdcb2fa46d3c0b31591ad928fdb80a6157cee" +
+        "06f68a17ee17fca453cde546e050788bd7b0a9fc9c5426110db97952c85f" +
+        "2da321301f301d0603551d0e04160414930cd024c979d193e9b9ee0df628" +
+        "3ffdf6976979300a06082a8648ce3d040302034800304502202ea3ea2b9e" +
+        "cd4d17cc1cabfff106b9842beb87b37da26867397edeb615439452022100" +
+        "989c039956872823c42f4417334ac80abf79f7a4a9f075cfaceb0738fd8d" +
+        "5d4d3140301b06092a864886f70d010914310e1e0c0063006c0069006500" +
+        "6e0074302106092a864886f70d0109153114041254696d65203137393834" +
+        "3834373634313937303d3021300906052b0e03021a050004142a5e738afe" +
+        "6a545b2306885faacd9c2650229c3b0414469e6c14bd2971a24471233641" +
+        "27fb8e57b6d38302020800";
+
+    /**
+     * Check if a provider loads the "client" key entry from a KeyStore, trying
+     * the KeyStore types in the same order as the conversion.
+     *
+     * @param p12 encoded KeyStore
+     * @return true if the KeyStore loads and has the key entry
+     */
+    private static boolean loadsKeyEntry(byte[] p12) {
+
+        for (String type : new String[] { "JKS", "PKCS12" }) {
+            try {
+                KeyStore store = KeyStore.getInstance(type);
+                store.load(new ByteArrayInputStream(p12), PASSWORD);
+                return store.isKeyEntry("client");
+            } catch (Exception e) {
+                /* Not supported by this type, try the next one */
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Convert a PKCS12 KeyStore that must be refused, with and without
+     * failOnInsertErrors. The conversion has to report the missing MAC, unless
+     * the provider already refused to load the KeyStore.
+     *
+     * @param name description of the KeyStore
+     * @param p12 encoded KeyStore
+     * @throws Exception on unexpected error
+     */
+    private static void assertNotConverted(String name, byte[] p12)
+        throws Exception {
+
+        for (boolean failOnErrors : new boolean[] { true, false }) {
+            try {
+                WolfCryptUtil.convertKeyStoreToWKS(
+                    new ByteArrayInputStream(p12), PASSWORD, PASSWORD,
+                    failOnErrors);
+                fail("Should not convert KeyStore: " + name +
+                    ", failOnInsertErrors: " + failOnErrors);
+            } catch (IOException e) {
+                assertTrue(name + ": " + e.getMessage(),
+                    e.getMessage().contains("no MAC") || !loadsKeyEntry(p12));
+            }
+        }
+    }
+
+    /**
+     * Test that a key entry is converted from a PKCS12 KeyStore that has a
+     * MAC, for definite and indefinite length encodings.
+     */
+    @Test
+    public void testConvertP12KeyEntryWithMac() throws Exception {
+        Assume.assumeTrue("ECC not compiled in", FeatureDetect.EccEnabled());
+
+        byte[] p12Bytes = Util.h2b(P12_KEY_ENTRY);
+        byte[][] stores = {
+            p12Bytes,
+            reencodeP12(p12Bytes, true, null, false, true),
+            reencodeP12(p12Bytes, true, null, true, true),
+            /* Octets after the PFX are ignored */
+            Arrays.copyOf(p12Bytes, p12Bytes.length + 2)
+        };
+
+        for (byte[] p12 : stores) {
+            InputStream wksStream = WolfCryptUtil.convertKeyStoreToWKS(
+                new ByteArrayInputStream(p12), PASSWORD, PASSWORD, true);
+            KeyStore wksStore = KeyStore.getInstance("WKS", WKS_PROVIDER);
+            wksStore.load(wksStream, PASSWORD);
+            assertNotNull("Private key should exist",
+                wksStore.getKey("client", PASSWORD));
+        }
+    }
+
+    /**
+     * Test that a key entry is not converted from a PKCS12 KeyStore without a
+     * MAC, for definite and indefinite length encodings.
+     */
+    @Test
+    public void testConvertP12KeyEntryRequiresMac() throws Exception {
+
+        byte[] bad;
+        byte[] p12Bytes = Util.h2b(P12_KEY_ENTRY);
+        byte[] nullElement = new byte[] { 0x05, 0x00 };
+
+        for (boolean indefinite : new boolean[] { false, true }) {
+            assertNotConverted("no MacData, indefinite: " + indefinite,
+                reencodeP12(p12Bytes, false, null, indefinite, indefinite));
+
+            /* MacData has to be the last field */
+            assertNotConverted("extra field, indefinite: " + indefinite,
+                reencodeP12(p12Bytes, true, nullElement, indefinite,
+                    indefinite));
+        }
+
+        /* A SEQUENCE after the PFX is not MacData */
+        bad = reencodeP12(p12Bytes, false, null, false, false);
+        bad = Arrays.copyOf(bad, bad.length + 2);
+        bad[bad.length - 2] = 0x30;
+        assertNotConverted("trailing SEQUENCE", bad);
+
+        /* MacData with a changed digest, last octet of DigestInfo */
+        bad = p12Bytes.clone();
+        int mac = derContentOffset(bad, pfxFieldOffset(bad, 2));
+        bad[derContentOffset(bad, mac) + derContentLength(bad, mac) - 1] ^= 1;
+        assertNotConverted("wrong MAC", bad);
+    }
+
+    /**
+     * Test that a PKCS12 KeyStore holding only certificates converts without
+     * a MAC, as the JDK writes cacerts.
+     */
+    @Test
+    public void testConvertP12CertificatesWithoutMac() throws Exception {
+
+        /* Some providers refuse a password for a KeyStore with no MAC */
+        char[] noPassword = new char[0];
+
+        String cert =
+            "308201483081eea003020102020900a2af743776645895300a06082a8648" +
+            "ce3d0403033017311530130603550403130c776f6c664a43452054657374" +
+            "3020170d3236313232383138313635375a180f3231323631323034313831" +
+            "3635375a3017311530130603550403130c776f6c664a4345205465737430" +
+            "59301306072a8648ce3d020106082a8648ce3d0301070342000493332300" +
+            "56df0f13165cc25c0af5170a933142e65a5fe2c5d4d078f14105b37fc994" +
+            "fdb64496fd8b6d60a16218e11257b152cb0a4d538bf287c0923d9c5f8c6b" +
+            "a321301f301d0603551d0e041604144b51f7e0dd9cbcd40abedfc2542b64" +
+            "7118ac5c0b300a06082a8648ce3d0403030349003046022100e1a7a461bc" +
+            "3366f3080509c1ac515cac9e25542be5a4dbd36a1b75b03a5a06cd022100" +
+            "cd58e91508546d829ed66bff62704a9198ef65b2946735954211aaa0ab4a" +
+            "dfa1";
+
+        /* Holds cert as a trusted entry, written by keytool without a MAC */
+        byte[] p12Bytes = Util.h2b(
+            "308201e5020103308201de06092a864886f70d010701a08201cf048201cb" +
+            "308201c7308201c306092a864886f70d010701a08201b4048201b0308201" +
+            "ac308201a8060b2a864886f70d010c0a0103a082016430820160060a2a86" +
+            "4886f70d01091601a08201500482014c" +
+            cert +
+            "3131301706092a864886f70d010914310a1e080063006500720074301606" +
+            "0c6086480186f966adca7b010131060604551d2500");
+
+        InputStream wksStream = WolfCryptUtil.convertKeyStoreToWKS(
+            new ByteArrayInputStream(p12Bytes), noPassword, PASSWORD, true);
+
+        KeyStore wksStore = KeyStore.getInstance("WKS", WKS_PROVIDER);
+        wksStore.load(wksStream, PASSWORD);
+        assertArrayEquals("Certificate should be preserved",
+            Util.h2b(cert), wksStore.getCertificate("cert").getEncoded());
     }
 
     /**
