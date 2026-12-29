@@ -590,6 +590,8 @@ public enum WolfCryptError {
     SERVER_HINT_ERROR    (-332),
     /** PSK key error */
     PSK_KEY_ERROR        (-333),
+    /** Duplicate entry error */
+    DUPE_ENTRY_E         (-334),
     /** gettimeofday failed */
     GETTIME_ERROR        (-337),
     /** getitimer failed */

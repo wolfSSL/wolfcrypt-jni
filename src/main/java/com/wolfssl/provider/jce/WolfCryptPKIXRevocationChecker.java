@@ -45,7 +45,6 @@ import com.wolfssl.wolfcrypt.WolfCryptException;
 import com.wolfssl.wolfcrypt.WolfCryptError;
 
 import java.security.cert.TrustAnchor;
-import javax.security.auth.x500.X500Principal;
 
 /**
  * wolfJCE implementation of PKIXRevocationChecker.
@@ -76,12 +75,6 @@ public class WolfCryptPKIXRevocationChecker extends PKIXRevocationChecker {
     /* State Tracking */
     private volatile boolean initialized;
 
-    /* Full certificate chain for finding issuers */
-    private List<X509Certificate> certChain;
-
-    /* Trust anchors for determining if issuer is a trust anchor */
-    private Set<TrustAnchor> trustAnchors;
-
     /* Last applied I/O timeout value from wolfjce.ioTimeout property.
      * Used to skip redundant JNI calls when multiple checkers or
      * repeated init() calls read the same property value. wolfIO_SetTimeout()
@@ -102,14 +95,16 @@ public class WolfCryptPKIXRevocationChecker extends PKIXRevocationChecker {
         this.options = EnumSet.noneOf(Option.class);
         this.certManager = null;
         this.initialized = false;
-        this.certChain = null;
-        this.trustAnchors = null;
         this.softFailExceptions =
             new ArrayList<CertPathValidatorException>();
     }
 
     /**
      * Set CertManager for OCSP operations.
+     *
+     * WolfCryptPKIXCertPathValidator loads each certificate's issuer into the
+     * CertManager before it calls check(). A caller that uses this checker
+     * without the validator must load the issuers itself.
      *
      * @param cm WolfSSLCertManager to use for OCSP checking
      */
@@ -118,30 +113,32 @@ public class WolfCryptPKIXRevocationChecker extends PKIXRevocationChecker {
     }
 
     /**
-     * Set certificate chain for finding issuers during OCSP validation.
+     * Set the certificate chain being validated. Has no effect.
      *
-     * The chain should be ordered from end-entity (index 0) toward root.
-     * This allows the revocation checker to find the issuer certificate
-     * for any certificate being checked.
+     * @param chain ignored
      *
-     * @param chain List of certificates in the chain
+     * @deprecated WolfCryptPKIXCertPathValidator loads each certificate's
+     *             issuer into the CertManager before it calls check(), so
+     *             this method has no effect. Other callers must load the
+     *             issuers into the CertManager. It may be removed in a
+     *             future release.
      */
+    @Deprecated
     public void setCertChain(List<X509Certificate> chain) {
-        this.certChain = chain;
     }
 
     /**
-     * Set trust anchors for OCSP validation.
+     * Set the trust anchors for OCSP validation. Has no effect.
      *
-     * Trust anchors are used to determine if a certificate's issuer is a
-     * trust anchor. If the issuer is a trust anchor with an actual
-     * certificate, that certificate is loaded so OCSP response verification
-     * can succeed.
+     * @param anchors ignored
      *
-     * @param anchors Set of trust anchors
+     * @deprecated WolfCryptPKIXCertPathValidator loads the trust anchors into
+     *             the CertManager, so this method has no effect. Other
+     *             callers must load the anchors into the CertManager. It may
+     *             be removed in a future release.
      */
+    @Deprecated
     public void setTrustAnchors(Set<TrustAnchor> anchors) {
-        this.trustAnchors = anchors;
     }
 
     /**
@@ -270,23 +267,24 @@ public class WolfCryptPKIXRevocationChecker extends PKIXRevocationChecker {
         noFallback = options.contains(Option.NO_FALLBACK);
 
         if (preferCrls) {
-            /* PREFER_CRLS set: Skip OCSP here, rely on CRL checking done by
-             * WolfCryptPKIXCertPathValidator. CRLs are loaded into the
-             * CertManager via checkRevocationEnabledAndLoadCRLs() and
-             * checked automatically during CertManagerVerify() which
-             * happens after this check() method returns.
+            /* PREFER_CRLS set: skip OCSP here and rely on the CRL checks
+             * of WolfCryptPKIXCertPathValidator.
+             * checkRevocationEnabledAndLoadCRLs() loads the CRLs, and
+             * CertManagerVerify() checks them before the validator calls
+             * check().
              *
-             * If NO_FALLBACK is not set, also try OCSP as secondary check. */
+             * If NO_FALLBACK is not set, also call checkOcsp(). It does
+             * nothing while OCSP is disabled in the CertManager, but throws if
+             * native wolfSSL lacks OCSP support. */
             if (!noFallback) {
                 try {
                     checkOcsp(x509Cert);
                 } catch (CertPathValidatorException e) {
-                    /* OCSP failed, but CRL is primary - let CRL checking
-                     * in CertManagerVerify() handle revocation status */
+                    /* handleException() fails validation unless SOFT_FAIL
+                     * is set */
                     handleException(e);
                 }
             }
-            /* CRL checking happens in CertManagerVerify() after this */
         }
         else {
             /* OCSP is primary revocation check method */
@@ -295,9 +293,9 @@ public class WolfCryptPKIXRevocationChecker extends PKIXRevocationChecker {
                 return; /* OCSP succeeded */
 
             } catch (CertPathValidatorException e) {
-                /* OCSP failed. If NO_FALLBACK, fail now. Otherwise, CRL
-                 * checking in CertManagerVerify() serves as implicit
-                 * fallback (if CRL is enabled in PKIXParameters). */
+                /* OCSP failed. handleException() fails validation unless
+                 * SOFT_FAIL is set. The validator skips CRL setup for an
+                 * OCSP-primary checker, so no CRL check follows. */
                 handleException(e);
             }
         }
@@ -319,9 +317,6 @@ public class WolfCryptPKIXRevocationChecker extends PKIXRevocationChecker {
                 "CertManager not available for OCSP checking");
         }
 
-        /* Load issuer cert so OCSP response signature can be verified */
-        loadIssuerForOcspVerification(cert);
-
         try {
             certDer = cert.getEncoded();
             certManager.CertManagerCheckOCSP(certDer, certDer.length);
@@ -332,77 +327,6 @@ public class WolfCryptPKIXRevocationChecker extends PKIXRevocationChecker {
 
         } catch (WolfCryptException e) {
             throw mapOcspException("OCSP check failed", e);
-        }
-    }
-
-    /**
-     * Find and load the issuer certificate for OCSP response verification.
-     *
-     * OCSP responses are typically signed by the issuer of the certificate
-     * being checked. This method finds the issuer in the certificate chain
-     * or trust anchors and loads it into the CertManager so the OCSP
-     * response signature can be verified.
-     *
-     * For the last certificate in the chain, the issuer is typically a
-     * trust anchor. If the trust anchor has an actual certificate, it is
-     * loaded for OCSP verification.
-     *
-     * @param cert Certificate whose issuer should be loaded
-     */
-    private void loadIssuerForOcspVerification(X509Certificate cert) {
-
-        if (certManager == null) {
-            return;
-        }
-
-        /* Find cert's position in the chain */
-        int certIndex = -1;
-        if (certChain != null) {
-            for (int i = 0; i < certChain.size(); i++) {
-                if (certChain.get(i).equals(cert)) {
-                    certIndex = i;
-                    break;
-                }
-            }
-        }
-
-        /* Issuer is the next cert in the chain (if it exists) */
-        if (certChain != null && certIndex >= 0 &&
-            certIndex + 1 < certChain.size()) {
-
-            X509Certificate issuer = certChain.get(certIndex + 1);
-
-            /* Only load if this is a CA certificate */
-            if (issuer.getBasicConstraints() >= 0) {
-                try {
-                    certManager.CertManagerLoadCA(issuer);
-                } catch (WolfCryptException e) {
-                    /* Ignore - may already be loaded or not needed */
-                }
-            }
-        }
-        else if (certIndex >= 0 && trustAnchors != null) {
-            /* Last cert in chain - issuer may be a trust anchor.
-             * Look for a trust anchor with a certificate that matches
-             * this cert's issuer. */
-            X500Principal issuerPrincipal = cert.getIssuerX500Principal();
-
-            for (TrustAnchor anchor : trustAnchors) {
-                X509Certificate anchorCert = anchor.getTrustedCert();
-                if (anchorCert != null) {
-                    /* Trust anchor has a certificate - check if it's
-                     * the issuer of our cert */
-                    if (anchorCert.getSubjectX500Principal().equals(
-                            issuerPrincipal)) {
-                        try {
-                            certManager.CertManagerLoadCA(anchorCert);
-                        } catch (WolfCryptException e) {
-                            /* Ignore - may already be loaded */
-                        }
-                        break;
-                    }
-                }
-            }
         }
     }
 
@@ -481,9 +405,6 @@ public class WolfCryptPKIXRevocationChecker extends PKIXRevocationChecker {
                 "Failed to parse OCSP response status: " + ocspStatus);
         }
 
-        /* Load issuer cert so OCSP response signature can be verified */
-        loadIssuerForOcspVerification(cert);
-
         try {
             certDer = cert.getEncoded();
 
@@ -547,10 +468,10 @@ public class WolfCryptPKIXRevocationChecker extends PKIXRevocationChecker {
     /**
      * Fail closed when a PREFER_CRLS/NO_FALLBACK checker has no CRL source.
      *
-     * check() runs before CRLs are loaded and cannot see whether a CRL source
-     * is configured, so the validator calls this after CRL setup. With OCSP
-     * suppressed by NO_FALLBACK and no CRL to check, revocation status is
-     * undetermined. Honors SOFT_FAIL via handleException().
+     * check() cannot tell whether the caller configured a CRL source, so the
+     * validator calls this method after CRL setup. When NO_FALLBACK
+     * suppresses OCSP and the CertStores hold no CRL, revocation status is
+     * undetermined. Honors SOFT_FAIL through handleException().
      *
      * @param certPath the CertPath being validated, for exception reporting
      * @param index index of the cert whose revocation status is undetermined
@@ -772,8 +693,8 @@ public class WolfCryptPKIXRevocationChecker extends PKIXRevocationChecker {
      * Clone this revocation checker.
      *
      * Clones configuration state (OCSP responder, options, responses, etc.)
-     * but not validation state (certManager, certChain, trustAnchors) which
-     * is set fresh by the CertPathValidator before each validation.
+     * but not validation state (certManager), which the CertPathValidator
+     * sets before each validation.
      *
      * @return Cloned WolfCryptPKIXRevocationChecker
      */
@@ -795,10 +716,6 @@ public class WolfCryptPKIXRevocationChecker extends PKIXRevocationChecker {
         cloned.ocspResponses = new HashMap<X509Certificate, byte[]>(
             this.ocspResponses);
         cloned.options = EnumSet.copyOf(this.options);
-
-        /* Note: certManager, certChain, and trustAnchors are not cloned.
-         * These are set by WolfCryptPKIXCertPathValidator before each
-         * validation call, so cloning them is unnecessary. */
 
         return cloned;
     }

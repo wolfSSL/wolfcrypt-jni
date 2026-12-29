@@ -995,6 +995,16 @@ the current system time by wolfSSL. This means that preloaded OCSP responses
 thisUpdate and nextUpdate dates. Historical OCSP responses with expired dates
 cannot be used, even with a date override.
 
+wolfJCE judges CRL expiry against the current system time. It skips a CRL whose
+nextUpdate has passed, even when the override date falls within its validity
+period, so validation with revocation checking needs a current CRL from each
+issuer.
+
+When a certificate is outside its validity period at the current time, wolfJCE
+needs a CRL from its issuer in the `CertStore` list. A CRL that native wolfSSL
+fetched from the certificate's CRL distribution point does not count. The same
+rule applies to a `CertStore` CA that signs CRLs.
+
 #### TrustAnchor Name Constraints
 
 Name constraints specified directly on a TrustAnchor (via the
@@ -1164,28 +1174,67 @@ in AES Key Wrap (RFC 3394) Notes.
 #### PKIXRevocationChecker `PREFER_CRLS` Check Order
 
 When using `PKIXRevocationChecker` with the `PREFER_CRLS` option and fallback
-enabled (i.e., `NO_FALLBACK` is not set), the SunJCE implementation checks
-CRL first, then falls back to OCSP if CRL checking fails.
+enabled (i.e., `NO_FALLBACK` is not set), the SUN provider checks CRLs first,
+then falls back to OCSP if CRL checking fails.
 
-wolfJCE cannot replicate this exact order due to how native wolfSSL handles
-CRL checking. The wolfSSL CertManager does not expose a separate API to
-explicitly check CRLs - instead, CRL checking happens automatically during
-certificate chain verification (`wolfSSL_CertManagerVerifyBuffer()`). This
-verification occurs after the `PKIXRevocationChecker.check()` method returns.
+wolfJCE checks CRLs first too, during native certificate verification
+(`wolfSSL_CertManagerVerifyBuffer()`), which runs on each certificate before
+`PKIXRevocationChecker.check()`. wolfJCE has no OCSP fallback, though. With
+`PREFER_CRLS` set, the checker leaves OCSP disabled in the native CertManager,
+so the OCSP checks in `check()` never report a cert as revoked, even from a
+preloaded response. As a result, when `PREFER_CRLS` is set with fallback
+enabled:
+- A cert that a CRL shows as revoked fails validation, as with the SUN
+  provider.
+- Any other CRL error fails validation, where the SUN provider would try OCSP.
+- When the `CertStore` list holds no CRL, wolfJCE skips CRL checking and runs
+  no revocation check at all. Set `NO_FALLBACK`, without `SOFT_FAIL`, to fail
+  validation instead.
 
-As a result, when `PREFER_CRLS` is set with fallback enabled:
-- **SunJCE**: CRL first, then OCSP fallback
-- **wolfJCE**: OCSP runs in `check()`, CRL runs during cert verification
+On a native wolfSSL build without OCSP support, `check()` fails every
+certificate when `PREFER_CRLS` is set without `NO_FALLBACK` or `SOFT_FAIL`,
+even with valid CRLs loaded. Set `NO_FALLBACK` on such builds.
 
-Both revocation methods are still checked when fallback is enabled, but the
-order differs. In practice, if either method determines the certificate is
-revoked, validation will fail. The difference only affects behavior when one
-method succeeds and the other would have failed (e.g., OCSP unreachable but
-CRL available).
+With `PREFER_CRLS` set, a preloaded response that is empty, does not parse, or
+has a non-successful status still fails validation, regardless of `SOFT_FAIL`.
 
 A `PKIXRevocationChecker` added with `addCertPathChecker()` applies
 irregardless of if `setRevocationEnabled()` is set, so `PREFER_CRLS` with CRLs
 in the `CertStore` list performs CRL checking even when revocation is disabled.
+
+#### CRL Signers
+
+wolfJCE loads a CRL from the `CertStore` list only when its signer is a trust
+anchor, a verified `CertPath` intermediate, or a `CertStore` CA that verifies
+from a trust anchor. wolfJCE uses `CertStore` CAs only to verify CRLs, never as
+issuers in the `CertPath`. As with the SUN provider, such a CA may chain to any
+trust anchor, although RFC 5280 requires the trust anchor of the `CertPath`.
+
+wolfJCE skips expired CRLs and CRLs whose signature algorithm fails
+`jdk.certpath.disabledAlgorithms`. Validation fails if any verified CRL from a
+certificate's issuer revokes the certificate, even a CRL that a newer one
+replaced. A certificate released from `certificateHold` thus fails until the
+older CRL expires or leaves the `CertStore` list. The SUN provider instead uses
+the first matching CRL it accepts, so its result depends on CRL order.
+
+An unusable CRL that carries the issuer name of a `CertPath` certificate leaves
+that certificate's revocation status undetermined. Validation then fails with
+`UNDETERMINED_REVOCATION_STATUS`, even with `SOFT_FAIL` set. wolfJCE ignores any
+other unusable CRL, as the SUN provider does. Since wolfJCE matches issuers by
+name, remove a replaced CA's CRLs from the `CertStore` list.
+
+A CRL is unusable when:
+
+- Its signer never verifies, or is a `CertStore` CA that verifies only through a
+  `CertPath` intermediate.
+- Its `CertStore` signer is revoked, or the signer's issuer has an unusable CRL.
+- Its signer is not a CA, or has a key usage extension that lacks `keyCertSign`
+  or `cRLSign`.
+- Its `CertStore` signer or trust anchor fails
+  `jdk.certpath.disabledAlgorithms`.
+- Native wolfSSL cannot parse it. wolfSSL 5.9.2 and later reject a CRL with any
+  critical extension they do not support, such as the `issuingDistributionPoint`
+  extension of a partitioned CRL.
 
 #### Indirect CRL Not Supported
 

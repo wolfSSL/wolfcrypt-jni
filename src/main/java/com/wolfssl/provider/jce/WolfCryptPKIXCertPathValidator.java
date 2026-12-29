@@ -21,11 +21,14 @@
 
 package com.wolfssl.provider.jce;
 
+import java.util.HashMap;
 import java.util.Iterator;
+import java.util.Map;
 import java.util.List;
 import java.util.Set;
-import java.util.Collection;
 import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.Date;
 import java.security.InvalidAlgorithmParameterException;
 import java.security.PublicKey;
@@ -61,6 +64,8 @@ import com.wolfssl.wolfcrypt.WolfCryptException;
 import java.io.ByteArrayInputStream;
 import java.security.cert.CertificateFactory;
 import java.security.cert.CertificateException;
+import java.security.cert.CertificateExpiredException;
+import java.security.cert.CertificateNotYetValidException;
 
 /**
  * wolfJCE implementation of CertPathValidator for PKIX (X.509)
@@ -92,7 +97,7 @@ public class WolfCryptPKIXCertPathValidator extends CertPathValidatorSpi {
      * For thread safety, each CertPathValidator creates its own callback
      * instance with its own override date.
      */
-    private class DateOverrideVerifyCallback
+    private static class DateOverrideVerifyCallback
         implements WolfSSLCertManagerVerifyCallback {
 
         private final Date overrideDate;
@@ -514,8 +519,8 @@ public class WolfCryptPKIXCertPathValidator extends CertPathValidatorSpi {
      * @throws CertPathValidatorException if a checker fails initialization
      */
     private List<PKIXCertPathChecker> initCertPathCheckers(
-        PKIXParameters params, WolfSSLCertManager cm,
-        List<X509Certificate> certs) throws CertPathValidatorException {
+        PKIXParameters params, WolfSSLCertManager cm)
+        throws CertPathValidatorException {
 
         int i = 0;
         List<PKIXCertPathChecker> pathCheckers = null;
@@ -538,14 +543,9 @@ public class WolfCryptPKIXCertPathValidator extends CertPathValidatorSpi {
             PKIXCertPathChecker checker = pathCheckers.get(i);
             log("initializing CertPathChecker: " + checker);
 
-            /* If this is our WolfCryptPKIXRevocationChecker, set the
-             * CertManager, cert chain, and trust anchors */
+            /* If this is our WolfCryptPKIXRevocationChecker, set CertManager */
             if (checker instanceof WolfCryptPKIXRevocationChecker) {
-                WolfCryptPKIXRevocationChecker revChecker =
-                    (WolfCryptPKIXRevocationChecker)checker;
-                revChecker.setCertManager(cm);
-                revChecker.setCertChain(certs);
-                revChecker.setTrustAnchors(params.getTrustAnchors());
+                ((WolfCryptPKIXRevocationChecker)checker).setCertManager(cm);
             }
 
             /* Initialize the checker for reverse order cert presentation,
@@ -593,7 +593,9 @@ public class WolfCryptPKIXCertPathValidator extends CertPathValidatorSpi {
      * trusted CA certificates.
      *
      * Trust anchors are always loaded with WOLFSSL_LOAD_FLAG_DATE_ERR_OKAY
-     * since per RFC 5280 trust anchors should not be date-validated.
+     * since per RFC 5280 trust anchors should not be date-validated. Skips
+     * an anchor whose key jdk.certpath.disabledAlgorithms disables, so that
+     * anchor vouches for no cert, CRL or OCSP response.
      *
      * @param params PKIXParameters from which to get TrustAnchor Set
      * @param cm WolfSSLCertManager to load TrustAnchors into as trusted roots
@@ -629,6 +631,14 @@ public class WolfCryptPKIXCertPathValidator extends CertPathValidatorSpi {
             X509Certificate anchorCert = anchor.getTrustedCert();
             if (anchorCert != null) {
                 try {
+                    checkTrustAnchorConstraints(anchor);
+                } catch (CertPathValidatorException e) {
+                    log("skipping TrustAnchor " +
+                        anchorCert.getSubjectX500Principal().getName() +
+                        ": " + e.getMessage());
+                    continue;
+                }
+                try {
                     cm.CertManagerLoadCA(anchorCert,
                         WolfSSLCertManager.WOLFSSL_LOAD_FLAG_DATE_ERR_OKAY);
 
@@ -653,9 +663,25 @@ public class WolfCryptPKIXCertPathValidator extends CertPathValidatorSpi {
      * Verify X509Certificate chain from top down, ending with peer/leaf
      * cert last.
      *
+     * Calls the registered CertPathCheckers on each certificate after it
+     * verifies and before loading it as an issuer. After loading a verified
+     * intermediate, loads the pending CRLs it signs, so they apply to the
+     * next certificate.
+     *
+     * @param path the CertPath being validated (for exception reporting)
+     * @param params PKIXParameters used for validation
+     * @param certs list of certificates from path
+     * @param cm WolfSSLCertManager holding the trust anchors
+     * @param pathCheckers initialized CertPathCheckers to call
+     * @param storeCrls CertStore CRLs and the CAs loaded to verify them,
+     *        updated in place
+     *
+     * @throws CertPathValidatorException if a certificate fails verification
+     *         or a checker
      */
     private void verifyCertChain(CertPath path, PKIXParameters params,
-        List<X509Certificate> certs, WolfSSLCertManager cm)
+        List<X509Certificate> certs, WolfSSLCertManager cm,
+        List<PKIXCertPathChecker> pathCheckers, CertStoreCrls storeCrls)
         throws CertPathValidatorException {
 
         int i = 0;
@@ -684,24 +710,305 @@ public class WolfCryptPKIXCertPathValidator extends CertPathValidatorSpi {
                     cert.getSubjectX500Principal().getName());
 
                 throw new CertPathValidatorException(
-                    "Failed verification on certificate", e, path, i);
+                    "Failed verification on certificate", e, path, i,
+                    crlReason(e.getError()));
             }
 
-            /* Verified successfully. If this is a CA and we have more certs,
-             * load this as trusted (intermediate). Use DATE_ERR_OKAY since
-             * this cert has already been date-validated above. */
+            callCertPathCheckers(cert, pathCheckers);
+
+            /* If this cert is a CA and more certs follow, load it as a
+             * trusted intermediate */
             if (i > 0 && cert.getBasicConstraints() >= 0) {
+                log("chain [" + i + "] is intermediate, loading as root");
+                loadVerifiedCa(cm, cert, storeCrls);
+            }
+        }
+    }
+
+    /**
+     * Check the path against the CertStore CRLs.
+     *
+     * Native wolfSSL holds one CRL per issuer name, so a path cert fails if
+     * any verified CRL from its issuer revokes it. It also fails if an
+     * unusable CRL carries its issuer name, since that CRL may list it. That
+     * failure stands even with SOFT_FAIL set. See unusableIssuers().
+     *
+     * With CRL checking enabled, a cert outside its validity period also
+     * fails when no CRL from its issuer loaded. See missingCrl().
+     *
+     * @param path the CertPath being validated (for exception reporting)
+     * @param certs list of certificates from path
+     * @param storeCrls CertStore CRLs and the CAs loaded to verify them
+     * @param crlChecking true if native CRL checking is enabled
+     *
+     * @throws CertPathValidatorException with REVOKED if a verified CRL
+     *         revokes a path cert, or UNDETERMINED_REVOCATION_STATUS if an
+     *         unusable CRL carries its issuer name or a needed CRL is missing
+     */
+    private void checkCertStoreCrls(CertPath path,
+        List<X509Certificate> certs, CertStoreCrls storeCrls,
+        boolean crlChecking) throws CertPathValidatorException {
+
+        int i = 0;
+        X500Principal issuer = null;
+        Set<X500Principal> unusable = storeCrls.unusableIssuers();
+
+        for (i = certs.size() - 1; i >= 0; i--) {
+            if (storeCrls.revokes(certs.get(i))) {
+                throw new CertPathValidatorException(
+                    "Certificate revoked by a CRL from its issuer", null,
+                    path, i, BasicReason.REVOKED);
+            }
+        }
+
+        for (i = certs.size() - 1; i >= 0; i--) {
+            issuer = certs.get(i).getIssuerX500Principal();
+            if (unusable.contains(issuer)) {
+                throw new CertPathValidatorException(
+                    "Unable to use CRL from " + issuer.getName(),
+                    storeCrls.loadError(issuer), path, i,
+                    BasicReason.UNDETERMINED_REVOCATION_STATUS);
+            }
+        }
+
+        if (!crlChecking) {
+            return;
+        }
+
+        for (i = certs.size() - 1; i >= 0; i--) {
+            if (storeCrls.missingCrl(certs.get(i))) {
+                throw new CertPathValidatorException(
+                    "No CRL loaded from the certificate issuer", null,
+                    path, i, BasicReason.UNDETERMINED_REVOCATION_STATUS);
+            }
+        }
+    }
+
+    /**
+     * Get the CertPathValidatorException reason for a native CRL error.
+     *
+     * @param err native error from CertManagerVerify()
+     *
+     * @return REVOKED for a revoked certificate, UNDETERMINED_REVOCATION_STATUS
+     *         for a missing or expired CRL, and UNSPECIFIED otherwise
+     */
+    private static BasicReason crlReason(WolfCryptError err) {
+
+        if (err == WolfCryptError.CRL_CERT_REVOKED) {
+            return BasicReason.REVOKED;
+        }
+        if (err == WolfCryptError.CRL_MISSING ||
+            err == WolfCryptError.CRL_CERT_DATE_ERR) {
+            return BasicReason.UNDETERMINED_REVOCATION_STATUS;
+        }
+        return BasicReason.UNSPECIFIED;
+    }
+
+    /**
+     * Load a verified certificate into the CertManager as a CA, then load
+     * the pending CRLs it signs.
+     *
+     * Uses DATE_ERR_OKAY, since verification already checked the
+     * certificate dates.
+     *
+     * @param cm WolfSSLCertManager to load into
+     * @param cert verified CA certificate
+     * @param storeCrls CertStore CRLs and the CAs loaded to verify them,
+     *        updated in place
+     */
+    private void loadVerifiedCa(WolfSSLCertManager cm, X509Certificate cert,
+        CertStoreCrls storeCrls) {
+
+        try {
+            cm.CertManagerLoadCA(cert,
+                WolfSSLCertManager.WOLFSSL_LOAD_FLAG_DATE_ERR_OKAY);
+        } catch (WolfCryptException e) {
+            /* wolfSSL 5.8.4 and older, built with WOLFSSL_TRUST_PEER_CERT
+             * and OPENSSL_COMPATIBLE_DEFAULTS, also load the CA as a trusted
+             * peer and can return a date error from that step after the CA
+             * loads. Log it and continue. */
+            log("CA load returned error, CA may still be loaded: " +
+                e.getMessage());
+        }
+
+        storeCrls.load(cm, cert.getSubjectX500Principal());
+    }
+
+    /**
+     * CertStore CRLs and the CertStore CAs loaded to verify them.
+     *
+     * Native wolfSSL verifies a CRL signature at load time, finds the signer
+     * by the CRL issuer name, and holds one CRL per issuer name. A CRL that
+     * fails to load stays pending, so a later load() can retry it once a CA
+     * of that name loads. load() drops an expired CRL, and a CRL whose
+     * signature algorithm jdk.certpath.disabledAlgorithms disables. A
+     * verified CRL that native rejects as a duplicate, or that a newer CRL
+     * replaces, moves to the verified list, so revokes() can still check it.
+     */
+    private static final class CertStoreCrls {
+
+        private final List<X509CRL> pending = new ArrayList<X509CRL>();
+        private final List<X509CRL> verified = new ArrayList<X509CRL>();
+        private final Map<X500Principal, X509CRL> inEffect =
+            new HashMap<X500Principal, X509CRL>();
+        private final List<X509Certificate> signers =
+            new ArrayList<X509Certificate>();
+        private final Map<X509CRL, WolfCryptException> loadErrors =
+            new HashMap<X509CRL, WolfCryptException>();
+
+        void add(X509CRL crl) {
+            pending.add(crl);
+        }
+
+        boolean hasPending() {
+            return !pending.isEmpty();
+        }
+
+        int pendingCount() {
+            return pending.size();
+        }
+
+        /* Get the last load error of a pending CRL from the issuer, or
+         * null */
+        WolfCryptException loadError(X500Principal issuer) {
+
+            for (X509CRL crl : pending) {
+                if (issuer.equals(crl.getIssuerX500Principal())) {
+                    return loadErrors.get(crl);
+                }
+            }
+            return null;
+        }
+
+        /* Get the issuer names of the CRLs not loaded yet */
+        Set<X500Principal> pendingIssuers() {
+
+            Set<X500Principal> names = new HashSet<X500Principal>();
+
+            for (X509CRL crl : pending) {
+                names.add(crl.getIssuerX500Principal());
+            }
+            return names;
+        }
+
+        void addSigner(X509Certificate cert) {
+            signers.add(cert);
+        }
+
+        /* Check whether a verified CRL from the cert's issuer revokes it */
+        boolean revokes(X509Certificate cert) {
+
+            X500Principal issuer = cert.getIssuerX500Principal();
+            X509CRL held = inEffect.get(issuer);
+
+            if (held != null && held.isRevoked(cert)) {
+                return true;
+            }
+            for (X509CRL crl : verified) {
+                if (issuer.equals(crl.getIssuerX500Principal()) &&
+                    crl.isRevoked(cert)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /**
+         * Check whether a cert has no CRL from its issuer loaded and lies
+         * outside its validity period. Native wolfSSL before 5.9.6 skips
+         * the CRL check for such a cert, but checks a current cert itself,
+         * possibly against a CRL that it fetched.
+         */
+        boolean missingCrl(X509Certificate cert) {
+
+            if (inEffect.containsKey(cert.getIssuerX500Principal())) {
+                return false;
+            }
+            try {
+                cert.checkValidity();
+                return false;
+            } catch (CertificateExpiredException |
+                CertificateNotYetValidException e) {
+                return true;
+            }
+        }
+
+        /**
+         * Get the issuer names of unusable CRLs: pending CRLs, and CRLs that
+         * a signer may have signed when a verified CRL revokes it, when its
+         * issuer has an unusable CRL, or when missingCrl() is true for it.
+         * Issuers match by name, so a signer can depend on a CA of the same
+         * name that loaded after it. The passes repeat until none adds a
+         * name.
+         */
+        Set<X500Principal> unusableIssuers() {
+
+            Set<X500Principal> names = pendingIssuers();
+            boolean changed = true;
+
+            while (changed) {
+                changed = false;
+                for (X509Certificate cert : signers) {
+                    if (names.contains(cert.getIssuerX500Principal()) ||
+                        missingCrl(cert) || revokes(cert)) {
+                        changed |= names.add(cert.getSubjectX500Principal());
+                    }
+                }
+            }
+
+            return names;
+        }
+
+        /**
+         * Load pending CRLs into the CertManager.
+         *
+         * @param cm WolfSSLCertManager to load CRLs into
+         * @param issuer only try CRLs from this issuer, or null to try all
+         */
+        void load(WolfSSLCertManager cm, X500Principal issuer) {
+
+            X509CRL crl = null;
+            X509CRL replaced = null;
+            X500Principal name = null;
+            WolfCryptError err = null;
+            Iterator<X509CRL> crlIterator = pending.iterator();
+
+            while (crlIterator.hasNext()) {
+                crl = crlIterator.next();
+                name = crl.getIssuerX500Principal();
+                if (issuer != null && !issuer.equals(name)) {
+                    continue;
+                }
+                if (WolfCryptUtil.isAlgorithmDisabledForCertPath(
+                    crl.getSigAlgName(), "jdk.certpath.disabledAlgorithms")) {
+                    log("dropping CRL from " + name.getName() +
+                        " with disabled algorithm " + crl.getSigAlgName());
+                    crlIterator.remove();
+                    continue;
+                }
+
                 try {
-                    cm.CertManagerLoadCA(cert,
-                        WolfSSLCertManager.WOLFSSL_LOAD_FLAG_DATE_ERR_OKAY);
-
-                    log("chain [" + i + "] is intermediate, loading as root");
-
+                    cm.CertManagerLoadCRL(crl);
+                    crlIterator.remove();
+                    replaced = inEffect.put(name, crl);
+                    if (replaced != null) {
+                        verified.add(replaced);
+                    }
                 } catch (WolfCryptException e) {
-                    /* CA may still be loaded despite error from trusted peer
-                     * loading on older wolfSSL */
-                    log("chain [" + i + "] intermediate load returned error, " +
-                        "CA may still be loaded: " + e.getMessage());
+                    err = e.getError();
+                    if (err == WolfCryptError.CRL_CERT_DATE_ERR) {
+                        log("dropping expired CRL from " + name.getName());
+                        crlIterator.remove();
+                    }
+                    else if (err == WolfCryptError.DUPE_ENTRY_E) {
+                        crlIterator.remove();
+                        verified.add(crl);
+                    }
+                    else {
+                        log("CRL did not load, keeping it pending: " +
+                            e.getMessage());
+                        loadErrors.put(crl, e);
+                    }
                 }
             }
         }
@@ -864,8 +1171,8 @@ public class WolfCryptPKIXCertPathValidator extends CertPathValidatorSpi {
      * Disable native CRL checking after a PREFER_CRLS checker found no CRL
      * to load, so wolfSSL doesn't fail chain validation on a missing CRL. With
      * NO_FALLBACK set, revocation is undetermined, which fails validation
-     * unless SOFT_FAIL is set. Without NO_FALLBACK, the OCSP result the
-     * checker already produced in check() propogates.
+     * unless SOFT_FAIL is set. Without NO_FALLBACK, validation proceeds with
+     * no CRL check.
      *
      * @param revChecker the registered PREFER_CRLS checker
      * @param noFallback true if the checker has NO_FALLBACK set
@@ -884,7 +1191,7 @@ public class WolfCryptPKIXCertPathValidator extends CertPathValidatorSpi {
             revChecker.handleMissingCrlRevocation(certPath, failIndex);
         }
         else {
-            log("no CRL loaded, PREFER_CRLS checker falls back to OCSP");
+            log("no CRL found, PREFER_CRLS checker continues without CRL");
         }
 
         try {
@@ -906,27 +1213,29 @@ public class WolfCryptPKIXCertPathValidator extends CertPathValidatorSpi {
      * irregardless of the revocation flag. A registered checker without
      * PREFER_CRLS handles revocation itself via OCSP.
      *
+     * Leaves each CRL it cannot load yet in storeCrls for verifyCertChain(),
+     * for example one signed by an intermediate in the path.
+     *
      * @param params parameters used to check if revocation is enabled and,
      *        if so load any CRLs available
      * @param cm WolfSSLCertManager to load CRLs into
      * @param certPath the CertPath being validated (for exception reporting)
      * @param certs list of certificates from certPath
      * @param pathCheckers list of registered CertPathCheckers
+     * @param storeCrls receives the CertStore CRLs
+     *
+     * @return true if native CRL checking stays enabled for the path
      *
      * @throws CertPathValidatorException if error is encountered during
      *        revocation checking or CRL loading
      */
-    private void checkRevocationEnabledAndLoadCRLs(PKIXParameters params,
+    private boolean checkRevocationEnabledAndLoadCRLs(PKIXParameters params,
         WolfSSLCertManager cm, CertPath certPath, List<X509Certificate> certs,
-        List<PKIXCertPathChecker> pathCheckers)
+        List<PKIXCertPathChecker> pathCheckers, CertStoreCrls storeCrls)
         throws CertPathValidatorException {
 
-        int i = 0;
-        int loadedCount = 0;
-        int certCount = 0;
         int failIndex = lastCertIndex(certs);
         List<CertStore> stores = null;
-        Collection<? extends CRL> crls = null;
         boolean hasRevocationChecker = false;
         boolean preferCrls = false;
         boolean noFallback = false;
@@ -961,7 +1270,7 @@ public class WolfCryptPKIXCertPathValidator extends CertPathValidatorSpi {
         if (hasRevocationChecker && !preferCrls) {
             log("PKIXRevocationChecker registered, skipping CRL setup " +
                 "(OCSP handles revocation)");
-            return;
+            return false;
         }
 
         if (params.isRevocationEnabled() || preferCrls) {
@@ -984,83 +1293,26 @@ public class WolfCryptPKIXCertPathValidator extends CertPathValidatorSpi {
             }
             log("CRL support enabled in native WolfSSLCertManager");
 
-            stores = params.getCertStores();
-            if (stores == null || stores.isEmpty()) {
-                log("no CertStores in PKIXParameters to load CRLs");
-
-                /* If revocation is enabled but no CRLs and no
-                 * PKIXRevocationChecker to handle OCSP, we cannot determine
-                 * revocation status. Per RFC 5280, this should fail. */
-                if (!hasRevocationChecker) {
-                    throwUndeterminedRevocationStatus(
-                        "Revocation checking enabled but no CRLs available " +
-                        "and no PKIXRevocationChecker configured for OCSP",
-                        certPath, certs);
-                }
-                else {
-                    handleMissingCrl(revChecker, noFallback, cm, certPath,
-                        failIndex);
-                }
-
-                return;
-            }
-
-            /* Load certificates from CertStores into CertManager. CRL issuer
-             * certificates may be in CertStores but not in the cert path being
-             * validated. Load before CRLs so wolfSSL can verify CRL sigs */
-            try {
-                for (i = 0; i < stores.size(); i++) {
-                    /* Use null selector to get all certificates */
-                    Collection<? extends Certificate> storeCerts =
-                        stores.get(i).getCertificates(null);
-                    for (Certificate cert : storeCerts) {
-                        if (cert instanceof X509Certificate) {
-                            try {
-                                cm.CertManagerLoadCA((X509Certificate)cert);
-                                certCount++;
-                            } catch (WolfCryptException e) {
-                                /* Log but not hard fail */
-                                log("Failed to load cert from CertStore: " +
-                                    e.getMessage());
-                            }
-                        }
-                    }
-                }
-            } catch (CertStoreException e) {
-                throw new CertPathValidatorException(
-                    "Failed to load certificates from CertStore", e);
-            }
-
-            log("loaded " + certCount +
-                " certs from CertStores into WolfSSLCertManager");
-
             /* Create CRL selector to help match target X509Certificate */
             X509CRLSelector selector = new X509CRLSelector();
             selector.setCertificateChecking(certs.get(0));
 
+            stores = params.getCertStores();
             try {
-                /* Find and load any matching CRLs */
-                for (i = 0; i < stores.size(); i++) {
-                    crls = stores.get(i).getCRLs(selector);
-                    for (CRL crl: crls) {
+                for (CertStore store : stores) {
+                    for (CRL crl : store.getCRLs(selector)) {
                         if (crl instanceof X509CRL) {
-                            cm.CertManagerLoadCRL((X509CRL)crl);
-                            loadedCount++;
+                            storeCrls.add((X509CRL)crl);
                         }
                     }
                 }
             } catch (CertStoreException e) {
                 throw new CertPathValidatorException(e);
-            } catch (WolfCryptException e) {
-                throw new CertPathValidatorException(
-                    "Failed to load CRL into native WolfSSLCertManager", e);
             }
 
-            log("loaded " + loadedCount + " CRLs into WolfSSLCertManager");
-
-            /* If no CRLs were loaded and no PKIXRevocationChecker is handling
-             * OCSP, we cannot determine revocation status. */
-            if (loadedCount == 0) {
+            /* No CRL and no PKIXRevocationChecker for OCSP leave revocation
+             * status undetermined, so validation fails, per RFC 5280 */
+            if (!storeCrls.hasPending()) {
                 if (!hasRevocationChecker) {
                     throwUndeterminedRevocationStatus(
                         "Revocation checking enabled but no CRLs found in " +
@@ -1072,11 +1324,132 @@ public class WolfCryptPKIXCertPathValidator extends CertPathValidatorSpi {
                     handleMissingCrl(revChecker, noFallback, cm, certPath,
                         failIndex);
                 }
+                return false;
             }
+
+            storeCrls.load(cm, null);
+            if (storeCrls.hasPending()) {
+                loadCrlSigners(params, cm, stores, storeCrls);
+            }
+
+            log(storeCrls.pendingCount() + " CertStore CRLs have not " +
+                "loaded yet");
+            return true;
         }
-        else {
-            log("revocation not enabled in PKIXParameters and no PREFER_CRLS" +
-                "checker registered");
+
+        log("revocation not enabled in PKIXParameters and no " +
+            "PREFER_CRLS checker registered");
+        return false;
+    }
+
+    /**
+     * Load pending CRLs signed by CertStore CA certificates that verify from
+     * the trust anchors.
+     *
+     * Verifies only CAs that may sign certificates and whose name matches the
+     * issuer of a pending CRL or the issuer of such a CA. Works down from the
+     * trust anchors one level per pass. Each pass verifies every candidate
+     * against what earlier passes loaded, and only then loads the CAs that
+     * verified, with the CRLs they sign. A CA thus never verifies against a
+     * CA from its own pass, so each level's CRLs are in place before the next
+     * pass checks the level below. A CRL that loads later can still revoke a
+     * loaded CA, so checkCertStoreCrls() checks the loaded CAs again at the
+     * end.
+     *
+     * Unloads the CAs afterwards, since CertStore certificates only verify
+     * CRL signatures and the path must verify from the trust anchors alone.
+     *
+     * @param params PKIXParameters holding the trust anchors
+     * @param cm WolfSSLCertManager holding the trust anchors
+     * @param stores CertStores to search for CA certificates
+     * @param storeCrls CertStore CRLs and the CAs loaded to verify them,
+     *        updated in place
+     *
+     * @throws CertPathValidatorException if reading a CertStore fails or
+     *         reloading the trust anchors fails
+     */
+    private void loadCrlSigners(PKIXParameters params, WolfSSLCertManager cm,
+        List<CertStore> stores, CertStoreCrls storeCrls)
+        throws CertPathValidatorException {
+
+        boolean loaded = false;
+        boolean added = false;
+        X509CertSelector caSelector = new X509CertSelector();
+        Set<X509Certificate> signers = new LinkedHashSet<X509Certificate>();
+        Set<X500Principal> crlIssuers = null;
+        List<X509Certificate> verified = new ArrayList<X509Certificate>();
+
+        /* Match CAs with keyCertSign or with no KeyUsage */
+        caSelector.setBasicConstraints(0);
+        caSelector.setKeyUsage(
+            new boolean[] { false, false, false, false, false, true });
+
+        /* Collect candidate CAs from every CertStore */
+        try {
+            for (CertStore store : stores) {
+                for (Certificate cert : store.getCertificates(caSelector)) {
+                    if (cert instanceof X509Certificate) {
+                        signers.add((X509Certificate)cert);
+                    }
+                }
+            }
+        } catch (CertStoreException e) {
+            throw new CertPathValidatorException(
+                "Failed to load certificates from CertStore", e);
+        }
+
+        while (storeCrls.hasPending()) {
+            /* Find the issuers of the CRLs still pending, and the issuers
+             * above them, since a CA verifies only once its issuer loads */
+            crlIssuers = storeCrls.pendingIssuers();
+            do {
+                added = false;
+                for (X509Certificate cert : signers) {
+                    if (crlIssuers.contains(cert.getSubjectX500Principal())) {
+                        added |= crlIssuers.add(cert.getIssuerX500Principal());
+                    }
+                }
+            } while (added);
+
+            /* Verify those candidates before loading any of them */
+            verified.clear();
+            for (X509Certificate cert : signers) {
+                if (!crlIssuers.contains(cert.getSubjectX500Principal())) {
+                    continue;
+                }
+                try {
+                    checkAlgorithmConstraints(cert, -1, null);
+                    cm.CertManagerVerify(cert);
+                    verified.add(cert);
+                } catch (CertPathValidatorException | WolfCryptException e) {
+                    log("CertStore CA does not verify yet: " +
+                        cert.getSubjectX500Principal().getName());
+                }
+            }
+
+            /* Stop once no candidate verifies */
+            if (verified.isEmpty()) {
+                break;
+            }
+
+            /* Load the CAs that verified, with the CRLs they sign */
+            signers.removeAll(verified);
+            for (X509Certificate cert : verified) {
+                storeCrls.addSigner(cert);
+                loadVerifiedCa(cm, cert, storeCrls);
+            }
+            loaded = true;
+        }
+
+        /* Leave only the trust anchors and the loaded CRLs */
+        if (loaded) {
+            try {
+                cm.CertManagerUnloadCAs();
+            } catch (WolfCryptException e) {
+                throw new CertPathValidatorException(
+                    "Unable to unload CAs from native WolfSSLCertManager", e);
+            }
+            loadTrustAnchorsIntoCertManager(params, cm);
         }
     }
 
@@ -1097,10 +1470,11 @@ public class WolfCryptPKIXCertPathValidator extends CertPathValidatorSpi {
      *   6. Sanitize Certificate objects in CertPath chain
      *       a. Check target certificate constraints meet target cert
      *       b. Check cert policies are not used (not supported)
-     *       c. Call registered CertPathCheckers on each certificate
-     *   7. Enable CRL if requested, load CRLs from getCertStores()
-     *   8. Verify X.509 certificate chain
-     *   9. Find top-most TrustAnchor for return object
+     *   7. Find the TrustAnchor of the path and check its key constraints
+     *   8. Enable CRL if requested, load CRLs from getCertStores()
+     *   9. Verify X.509 certificate chain from the trust anchor down,
+     *      calling registered CertPathCheckers on each certificate
+     *  10. Check the path against the CertStore CRLs
      *
      * @param certPath the CertPath to be validated. CertPath entries are
      *                 ordered from leaf/peer up the chain to CA/root last.
@@ -1124,6 +1498,8 @@ public class WolfCryptPKIXCertPathValidator extends CertPathValidatorSpi {
         PKIXParameters pkixParams = null;
         List<X509Certificate> certs = null;
         List<PKIXCertPathChecker> pathCheckers = null;
+        CertStoreCrls storeCrls = new CertStoreCrls();
+        boolean crlChecking = false;
         WolfSSLCertManager cm = null;
         TrustAnchor trustAnchor = null;
 
@@ -1233,20 +1609,20 @@ public class WolfCryptPKIXCertPathValidator extends CertPathValidatorSpi {
 
             /* Initialize all PKIXCertPathCheckers before calling check().
              * Store returned list to use same checker instances for init() and
-             * check(). Pass certs so revocation checker can find issuers
-             * for OCSP response verification. */
-            pathCheckers = initCertPathCheckers(pkixParams, cm, certs);
+             * check(). */
+            pathCheckers = initCertPathCheckers(pkixParams, cm);
 
             /* Sanity checks on certs from PKIXParameters constraints */
             for (i = 0; i < certs.size(); i++) {
                 sanitizeX509Certificate(certs.get(i), i, certPath, pkixParams);
             }
 
-            /* Call registered CertPathCheckers from the cert closest
-             * to the trust anchor toward the target, matching
-             * init(false) reverse presentation order */
-            for (i = certs.size() - 1; i >= 0; i--) {
-                callCertPathCheckers(certs.get(i), pathCheckers);
+            /* The CertManager lacks a disabled anchor, so check the anchor
+             * of the path before the walk reports a missing signer */
+            trustAnchor = findTrustAnchor(pkixParams,
+                certs.get(certs.size() - 1));
+            if (trustAnchor != null) {
+                checkTrustAnchorConstraints(trustAnchor);
             }
 
             /* Enable CRL if PKIXParameters.isRevocationEnabled(), load any
@@ -1255,23 +1631,18 @@ public class WolfCryptPKIXCertPathValidator extends CertPathValidatorSpi {
              * against trusted roots on load. Pass pathCheckers so we can skip
              * CRL setup when a PKIXRevocationChecker is handling revocation
              * via OCSP. */
-            checkRevocationEnabledAndLoadCRLs(pkixParams, cm, certPath, certs,
-                pathCheckers);
+            crlChecking = checkRevocationEnabledAndLoadCRLs(pkixParams, cm,
+                certPath, certs, pathCheckers, storeCrls);
 
-            /* Verify cert chain */
-            verifyCertChain(certPath, pkixParams, certs, cm);
+            /* Verify cert chain, calling CertPathCheckers on each cert */
+            verifyCertChain(certPath, pkixParams, certs, cm, pathCheckers,
+                storeCrls);
+            checkCertStoreCrls(certPath, certs, storeCrls, crlChecking);
 
-            /* Cert chain has been verified, find TrustAnchor to return
-             * in PKIXCertPathValidatorResult */
-            trustAnchor = findTrustAnchor(pkixParams,
-                certs.get(certs.size() - 1));
-
-            /* Check trust anchor public key constraints */
             if (trustAnchor == null) {
                 throw new CertPathValidatorException(
                     "Unable to find matching trust anchor");
             }
-            checkTrustAnchorConstraints(trustAnchor);
 
         } finally {
             /* Free native WolfSSLCertManager resources */
@@ -1314,8 +1685,9 @@ public class WolfCryptPKIXCertPathValidator extends CertPathValidatorSpi {
      *
      * @param msg Log message to be printed
      */
-    private void log(String msg) {
-        WolfCryptDebug.log(getClass(), WolfCryptDebug.INFO, () -> msg);
+    private static void log(String msg) {
+        WolfCryptDebug.log(WolfCryptPKIXCertPathValidator.class,
+            WolfCryptDebug.INFO, () -> msg);
     }
 }
 
