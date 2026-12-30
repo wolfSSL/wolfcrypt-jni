@@ -320,10 +320,6 @@ public class WolfCryptECKeyFactory extends KeyFactorySpi {
                     "ECParameterSpec cannot be null");
             }
 
-            /* Validate ECParameterSpec is supported by wolfCrypt,
-             * throws WolfCryptException if invalid */
-            WolfCryptECParameterSpec.validateParameters(keySpec.getParams());
-
             /* Get curve name from ECParameterSpec */
             try {
                 curveName = WolfCryptECParameterSpec.getCurveName(
@@ -576,10 +572,6 @@ public class WolfCryptECKeyFactory extends KeyFactorySpi {
                 throw new InvalidKeySpecException(
                     "ECParameterSpec cannot be null");
             }
-
-            /* Validate ECParameterSpec is supported by wolfCrypt,
-             * throws WolfCryptException if invalid */
-            WolfCryptECParameterSpec.validateParameters(keySpec.getParams());
 
             /* Get curve name from ECParameterSpec */
             try {
