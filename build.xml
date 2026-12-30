@@ -189,12 +189,12 @@
             optimize="${java.optimize}"
             source="${java.source}"
             target="${java.target}"
-            classpathref="classpath"
             includeantruntime="false">
             <!-- ML-KEM KEM SPI needs javax.crypto.KEM (JDK 21+) -->
             <exclude name="com/wolfssl/provider/jce/WolfCryptMlKemKem.java"
                 unless="isJava21Plus"/>
             <compilerarg value="-Xlint:-options" />
+            <compilerarg value="-proc:none" />
         </javac>
         <!-- Copy resources to build directory for ServiceLoader -->
         <copy todir="${build.dir}" failonerror="false">
@@ -211,12 +211,12 @@
             optimize="${java.optimize}"
             source="${java.source}"
             target="${java.target}"
-            classpathref="classpath"
             includeantruntime="false">
             <!-- ML-KEM KEM SPI needs javax.crypto.KEM (JDK 21+) -->
             <exclude name="com/wolfssl/provider/jce/WolfCryptMlKemKem.java"
                 unless="isJava21Plus"/>
             <compilerarg value="-Xlint:-options" />
+            <compilerarg value="-proc:none" />
         </javac>
         <!-- Copy resources to build directory for ServiceLoader -->
         <copy todir="${build.dir}" failonerror="false">
