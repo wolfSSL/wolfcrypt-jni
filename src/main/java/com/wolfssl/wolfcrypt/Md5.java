@@ -29,7 +29,7 @@ import java.nio.ByteBuffer;
 public class Md5 extends MessageDigest implements Cloneable {
 
     /** MD5 hash type */
-    public static final int TYPE = 0; /* hash type unique */
+    public static final int TYPE = WolfCrypt.WC_HASH_TYPE_MD5;
     /** MD5 digest size */
     public static final int DIGEST_SIZE = 16;
 
