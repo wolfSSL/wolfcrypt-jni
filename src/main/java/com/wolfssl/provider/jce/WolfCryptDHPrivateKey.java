@@ -26,6 +26,7 @@ import java.io.IOException;
 import java.io.ObjectInputStream;
 import java.math.BigInteger;
 import java.util.Arrays;
+import java.util.Objects;
 import javax.security.auth.Destroyable;
 
 import javax.crypto.interfaces.DHPrivateKey;
@@ -630,11 +631,16 @@ public class WolfCryptDHPrivateKey implements DHPrivateKey, Destroyable {
     @Override
     public int hashCode() {
 
+        DHParameterSpec params = null;
+
         synchronized (stateLock) {
             if (destroyed) {
                 return 0;
             }
-            return Arrays.hashCode(encoded);
+
+            /* Hash the values that equals() compares */
+            params = getParams();
+            return Objects.hash(getX(), params.getP(), params.getG());
         }
     }
 
@@ -650,37 +656,22 @@ public class WolfCryptDHPrivateKey implements DHPrivateKey, Destroyable {
 
         DHPrivateKey other = (DHPrivateKey) obj;
 
-        synchronized (stateLock) {
-            if (destroyed) {
+        /* Compare by value, since two encodings can hold the same key */
+        try {
+            DHParameterSpec params = getParams();
+            DHParameterSpec otherParams = other.getParams();
+
+            if (getX().equals(other.getX()) &&
+                params.getP().equals(otherParams.getP()) &&
+                params.getG().equals(otherParams.getG())) {
+                return true;
+
+            } else {
                 return false;
             }
 
-            /* Compare encoded forms if both are WolfCryptDHPrivateKey */
-            if (obj instanceof WolfCryptDHPrivateKey) {
-                WolfCryptDHPrivateKey otherWolf =
-                    (WolfCryptDHPrivateKey) obj;
-
-                synchronized (otherWolf.stateLock) {
-                    if (otherWolf.destroyed) {
-                        return false;
-                    }
-                    return Arrays.equals(this.encoded, otherWolf.encoded);
-                }
-            }
-
-            /* Compare with other DHPrivateKey implementations */
-            try {
-                if (getX().equals(other.getX()) &&
-                    getParams().equals(other.getParams())) {
-                    return true;
-
-                } else {
-                    return false;
-                }
-
-            } catch (Exception e) {
-                return false;
-            }
+        } catch (Exception e) {
+            return false;
         }
     }
 
