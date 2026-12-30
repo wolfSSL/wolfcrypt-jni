@@ -27,7 +27,10 @@ import org.junit.rules.TestRule;
 import org.junit.rules.TestWatcher;
 import org.junit.runner.Description;
 
+import java.util.Arrays;
 import java.util.ArrayList;
+import java.io.ByteArrayOutputStream;
+import java.util.Objects;
 import java.math.BigInteger;
 import java.security.KeyFactory;
 import java.security.KeyPair;
@@ -47,6 +50,7 @@ import javax.crypto.interfaces.DHPublicKey;
 import javax.crypto.spec.DHParameterSpec;
 import javax.crypto.spec.DHPrivateKeySpec;
 import javax.crypto.spec.DHPublicKeySpec;
+import javax.security.auth.Destroyable;
 
 import org.junit.Assume;
 import org.junit.BeforeClass;
@@ -1228,5 +1232,197 @@ public class WolfCryptDHKeyFactoryTest {
         } catch (IllegalStateException e) {
             /* expected */
         }
+    }
+
+    /* DH public key from another implementation, with its own params */
+    private static final class ForeignDHPublicKey implements DHPublicKey {
+
+        private static final long serialVersionUID = 1L;
+        private final BigInteger y;
+        private final transient DHParameterSpec params;
+
+        ForeignDHPublicKey(BigInteger y, BigInteger p, BigInteger g) {
+            this.y = y;
+            this.params = new DHParameterSpec(p, g);
+        }
+
+        public BigInteger getY() {
+            return y;
+        }
+
+        public DHParameterSpec getParams() {
+            return params;
+        }
+
+        public String getAlgorithm() {
+            return "DH";
+        }
+
+        public String getFormat() {
+            return null;
+        }
+
+        public byte[] getEncoded() {
+            return null;
+        }
+    }
+
+    /* DH private key from another implementation, with its own params */
+    private static final class ForeignDHPrivateKey implements DHPrivateKey {
+
+        private static final long serialVersionUID = 1L;
+        private final BigInteger x;
+        private final transient DHParameterSpec params;
+
+        ForeignDHPrivateKey(BigInteger x, BigInteger p, BigInteger g) {
+            this.x = x;
+            this.params = new DHParameterSpec(p, g);
+        }
+
+        public BigInteger getX() {
+            return x;
+        }
+
+        public DHParameterSpec getParams() {
+            return params;
+        }
+
+        public String getAlgorithm() {
+            return "DH";
+        }
+
+        public String getFormat() {
+            return null;
+        }
+
+        public byte[] getEncoded() {
+            return null;
+        }
+    }
+
+    /**
+     * A wolfJCE DH key equals a DH key from another implementation with the
+     * same value, prime and generator, and no key that differs in any of
+     * them. Its hash covers the same values.
+     */
+    @Test
+    public void testDHKeyEqualsForeignKey() throws Exception {
+
+        Assume.assumeTrue(FeatureDetect.DhEnabled());
+        Assume.assumeTrue(enabledKeySizes.contains(2048));
+
+        KeyPairGenerator kpg = KeyPairGenerator.getInstance("DH", "wolfJCE");
+        kpg.initialize(2048);
+        KeyPair kp = kpg.generateKeyPair();
+        DHPublicKey pub = (DHPublicKey)kp.getPublic();
+        DHPrivateKey priv = (DHPrivateKey)kp.getPrivate();
+        BigInteger y = pub.getY();
+        BigInteger x = priv.getX();
+        BigInteger p = pub.getParams().getP();
+        BigInteger g = pub.getParams().getG();
+        BigInteger two = BigInteger.valueOf(2);
+
+        assertTrue(pub.equals(new ForeignDHPublicKey(y, p, g)));
+        assertFalse(pub.equals(new ForeignDHPublicKey(y.add(two), p, g)));
+        assertFalse(pub.equals(new ForeignDHPublicKey(y, p.add(two), g)));
+        assertFalse(pub.equals(new ForeignDHPublicKey(y, p, g.add(two))));
+
+        assertTrue(priv.equals(new ForeignDHPrivateKey(x, p, g)));
+        assertFalse(priv.equals(new ForeignDHPrivateKey(x.add(two), p, g)));
+        assertFalse(priv.equals(new ForeignDHPrivateKey(x, p.add(two), g)));
+        assertFalse(priv.equals(new ForeignDHPrivateKey(x, p, g.add(two))));
+
+        assertEquals(Objects.hash(y, p, g), pub.hashCode());
+        assertEquals(Objects.hash(x, p, g), priv.hashCode());
+
+        /* SunJCE keys with the same values compare equal both ways */
+        if (Security.getProvider("SunJCE") != null) {
+            KeyFactory sunKf = KeyFactory.getInstance("DH", "SunJCE");
+            PublicKey sunPub =
+                sunKf.generatePublic(new DHPublicKeySpec(y, p, g));
+            PrivateKey sunPriv =
+                sunKf.generatePrivate(new DHPrivateKeySpec(x, p, g));
+
+            assertTrue(pub.equals(sunPub));
+            assertTrue(sunPub.equals(pub));
+            assertEquals(sunPub.hashCode(), pub.hashCode());
+            assertTrue(priv.equals(sunPriv));
+            assertTrue(sunPriv.equals(priv));
+            assertEquals(sunPriv.hashCode(), priv.hashCode());
+        }
+    }
+
+    /* Append bytes inside the outer SEQUENCE of a DER encoding */
+    private static byte[] appendToSequence(byte[] der, byte[] extra) {
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        int header = ((der[1] & 0x80) == 0) ? 2 : 2 + (der[1] & 0x7F);
+        int len = der.length - header + extra.length;
+
+        out.write(0x30);
+        if (len > 0xFF) {
+            out.write(0x82);
+            out.write(len >> 8);
+        }
+        else if (len > 0x7F) {
+            out.write(0x81);
+        }
+        out.write(len & 0xFF);
+        out.write(der, header, der.length - header);
+        out.write(extra, 0, extra.length);
+
+        return out.toByteArray();
+    }
+
+    /**
+     * Two wolfJCE DH keys with the same values in different encodings are
+     * equal and hash alike, and a destroyed key equals no key.
+     */
+    @Test
+    public void testDHKeyEqualsAcrossEncodings() throws Exception {
+
+        Assume.assumeTrue(FeatureDetect.DhEnabled());
+        Assume.assumeTrue(enabledKeySizes.contains(2048));
+
+        KeyPairGenerator kpg = KeyPairGenerator.getInstance("DH", "wolfJCE");
+        kpg.initialize(2048);
+        KeyPair kp = kpg.generateKeyPair();
+        PrivateKey priv = kp.getPrivate();
+        PublicKey pub = kp.getPublic();
+        PublicKey trailing = null;
+        KeyFactory kf = KeyFactory.getInstance("DH", "wolfJCE");
+
+        /* PKCS#8 with an empty attributes set */
+        PrivateKey withAttrs = kf.generatePrivate(new PKCS8EncodedKeySpec(
+            appendToSequence(priv.getEncoded(),
+                new byte[] { (byte)0xA0, 0x00 })));
+
+        assertFalse(Arrays.equals(priv.getEncoded(), withAttrs.getEncoded()));
+        assertTrue(priv.equals(withAttrs));
+        assertTrue(withAttrs.equals(priv));
+        assertEquals(priv.hashCode(), withAttrs.hashCode());
+
+        withAttrs.destroy();
+        assertFalse(priv.equals(withAttrs));
+        assertFalse(withAttrs.equals(priv));
+
+        /* X.509 with a trailing element, which the parser ignores today. A
+         * stricter parser leaves no second encoding to compare. */
+        try {
+            trailing = kf.generatePublic(new X509EncodedKeySpec(
+                appendToSequence(pub.getEncoded(),
+                    new byte[] { 0x05, 0x00 })));
+        } catch (InvalidKeySpecException e) {
+            return;
+        }
+
+        assertFalse(Arrays.equals(pub.getEncoded(), trailing.getEncoded()));
+        assertTrue(pub.equals(trailing));
+        assertTrue(trailing.equals(pub));
+        assertEquals(pub.hashCode(), trailing.hashCode());
+
+        ((Destroyable)trailing).destroy();
+        assertFalse(pub.equals(trailing));
+        assertFalse(trailing.equals(pub));
     }
 }
