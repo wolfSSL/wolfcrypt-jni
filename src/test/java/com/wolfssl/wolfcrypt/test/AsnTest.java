@@ -30,6 +30,13 @@ import org.junit.Test;
 import org.junit.BeforeClass;
 
 import com.wolfssl.wolfcrypt.Asn;
+import com.wolfssl.wolfcrypt.FeatureDetect;
+import com.wolfssl.wolfcrypt.Md5;
+import com.wolfssl.wolfcrypt.Sha;
+import com.wolfssl.wolfcrypt.Sha224;
+import com.wolfssl.wolfcrypt.Sha256;
+import com.wolfssl.wolfcrypt.Sha384;
+import com.wolfssl.wolfcrypt.Sha512;
 import com.wolfssl.wolfcrypt.WolfCryptError;
 import com.wolfssl.wolfcrypt.WolfCryptException;
 
@@ -72,6 +79,32 @@ public class AsnTest {
         assertNotEquals("ED448k should not be zero", 0, Asn.ED448k);
         assertNotEquals("ED25519k and ED448k must differ", Asn.ED25519k,
             Asn.ED448k);
+    }
+
+    /**
+     * getCTC_HashOID() maps each digest class TYPE to the OID of that hash.
+     */
+    @Test
+    public void testGetCTC_HashOIDFromDigestTypes() {
+
+        if (FeatureDetect.Md5Enabled()) {
+            assertEquals(Asn.MD5h, Asn.getCTC_HashOID(Md5.TYPE));
+        }
+        if (FeatureDetect.ShaEnabled()) {
+            assertEquals(Asn.SHAh, Asn.getCTC_HashOID(Sha.TYPE));
+        }
+        if (FeatureDetect.Sha224Enabled()) {
+            assertEquals(Asn.SHA224h, Asn.getCTC_HashOID(Sha224.TYPE));
+        }
+        if (FeatureDetect.Sha256Enabled()) {
+            assertEquals(Asn.SHA256h, Asn.getCTC_HashOID(Sha256.TYPE));
+        }
+        if (FeatureDetect.Sha384Enabled()) {
+            assertEquals(Asn.SHA384h, Asn.getCTC_HashOID(Sha384.TYPE));
+        }
+        if (FeatureDetect.Sha512Enabled()) {
+            assertEquals(Asn.SHA512h, Asn.getCTC_HashOID(Sha512.TYPE));
+        }
     }
 
     @Test

@@ -9,8 +9,6 @@ extern "C" {
 #endif
 #undef com_wolfssl_wolfcrypt_Sha512_NULL
 #define com_wolfssl_wolfcrypt_Sha512_NULL 0LL
-#undef com_wolfssl_wolfcrypt_Sha512_TYPE
-#define com_wolfssl_wolfcrypt_Sha512_TYPE 4L
 #undef com_wolfssl_wolfcrypt_Sha512_DIGEST_SIZE
 #define com_wolfssl_wolfcrypt_Sha512_DIGEST_SIZE 64L
 /*

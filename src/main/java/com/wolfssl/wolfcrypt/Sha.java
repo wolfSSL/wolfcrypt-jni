@@ -29,7 +29,7 @@ import java.nio.ByteBuffer;
 public class Sha extends MessageDigest implements Cloneable {
 
     /** SHA-1 hash type */
-    public static final int TYPE = 1; /* hash type unique */
+    public static final int TYPE = WolfCrypt.WC_HASH_TYPE_SHA;
     /** SHA-1 digest size */
     public static final int DIGEST_SIZE = 20;
 

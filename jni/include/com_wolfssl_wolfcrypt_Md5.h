@@ -9,8 +9,6 @@ extern "C" {
 #endif
 #undef com_wolfssl_wolfcrypt_Md5_NULL
 #define com_wolfssl_wolfcrypt_Md5_NULL 0LL
-#undef com_wolfssl_wolfcrypt_Md5_TYPE
-#define com_wolfssl_wolfcrypt_Md5_TYPE 0L
 #undef com_wolfssl_wolfcrypt_Md5_DIGEST_SIZE
 #define com_wolfssl_wolfcrypt_Md5_DIGEST_SIZE 16L
 /*
