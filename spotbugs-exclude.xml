@@ -688,16 +688,6 @@
     </Match>
     <Match>
         <Class name="com.wolfssl.provider.jce.WolfCryptPKIXRevocationChecker"/>
-        <Method name="setCertChain"/>
-        <Bug pattern="EI_EXPOSE_REP2"/>
-    </Match>
-    <Match>
-        <Class name="com.wolfssl.provider.jce.WolfCryptPKIXRevocationChecker"/>
-        <Method name="setTrustAnchors"/>
-        <Bug pattern="EI_EXPOSE_REP2"/>
-    </Match>
-    <Match>
-        <Class name="com.wolfssl.provider.jce.WolfCryptPKIXRevocationChecker"/>
         <Method name="setOcspResponderCert"/>
         <Bug pattern="EI_EXPOSE_REP2"/>
     </Match>

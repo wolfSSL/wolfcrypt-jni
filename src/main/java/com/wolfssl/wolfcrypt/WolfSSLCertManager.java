@@ -481,13 +481,16 @@ public class WolfSSLCertManager extends WolfObject {
     public synchronized void CertManagerLoadCRL(X509CRL crl)
         throws IllegalStateException, WolfCryptException {
 
+        byte[] der = null;
+
         if (crl == null) {
             throw new WolfCryptException("Input X509CRL is null");
         }
 
         try {
-            CertManagerLoadCRLBuffer(crl.getEncoded(),
-                crl.getEncoded().length, WolfCrypt.SSL_FILETYPE_ASN1);
+            der = crl.getEncoded();
+            CertManagerLoadCRLBuffer(der, der.length,
+                WolfCrypt.SSL_FILETYPE_ASN1);
         } catch (CRLException e) {
             throw new WolfCryptException(e);
         }

@@ -958,7 +958,8 @@ public class WolfCryptPKIXRevocationCheckerTest {
     }
 
     @Test
-    public void testRevocationCheckerCheckWithCertChain() throws Exception {
+    public void testRevocationCheckerCheckWithIssuerInCertManager()
+        throws Exception {
 
         if (!WolfCrypt.OcspEnabled()) {
             /* Skip test if OCSP not compiled in */
@@ -981,11 +982,6 @@ public class WolfCryptPKIXRevocationCheckerTest {
             (X509Certificate)cf.generateCertificate(fis);
         fis.close();
 
-        /* Set up cert chain (server -> CA) */
-        List<X509Certificate> certChain = new ArrayList<X509Certificate>();
-        certChain.add(serverCert);
-        certChain.add(caCert);
-
         /* Set SOFT_FAIL and OCSP override URL to force OCSP attempt.
          * Test certs don't have embedded OCSP URL. */
         Set<Option> options = EnumSet.of(Option.SOFT_FAIL);
@@ -996,12 +992,10 @@ public class WolfCryptPKIXRevocationCheckerTest {
         WolfSSLCertManager cm = new WolfSSLCertManager();
         cm.CertManagerLoadCA(caCert);
         checker.setCertManager(cm);
-        checker.setCertChain(certChain);
         checker.init(false);
 
-        /* check() should work (soft fail mode) and issuer should be found
-         * from the cert chain. wolfSSL may or may not actually attempt OCSP
-         * for certs without embedded OCSP URLs */
+        /* check() should pass in soft fail mode, whether or not wolfSSL
+         * tries OCSP for a cert without an OCSP URL */
         checker.check(serverCert, null);
 
         cm.free();
@@ -1032,8 +1026,8 @@ public class WolfCryptPKIXRevocationCheckerTest {
         checker.setCertManager(cm);
         checker.init(false);
 
-        /* check() should return without doing OCSP (CRL check happens
-         * later in CertManagerVerify) */
+        /* check() should return without OCSP, since the validator checks
+         * CRLs in CertManagerVerify() */
         checker.check(serverCert, null);
 
         /* Should have no soft fail exceptions since OCSP wasn't tried */
@@ -1044,8 +1038,17 @@ public class WolfCryptPKIXRevocationCheckerTest {
         cm.free();
     }
 
+    /* CertManager that fails the test if OCSP is enabled */
+    private static class NoOcspCertManager extends WolfSSLCertManager {
+
+        @Override
+        public synchronized void CertManagerEnableOCSP(int options) {
+            fail("PREFER_CRLS must leave OCSP disabled");
+        }
+    }
+
     @Test
-    public void testRevocationCheckerPreferCrlsWithFallbackTriesOcsp()
+    public void testRevocationCheckerPreferCrlsWithFallbackSkipsOcsp()
         throws Exception {
 
         if (!WolfCrypt.OcspEnabled()) {
@@ -1069,24 +1072,22 @@ public class WolfCryptPKIXRevocationCheckerTest {
             (X509Certificate)cf.generateCertificate(fis);
         fis.close();
 
-        /* Set PREFER_CRLS with SOFT_FAIL (no NO_FALLBACK) - should try OCSP
-         * as fallback. Set OCSP override URL to force attempt since test
-         * certs don't have embedded OCSP URL. */
+        /* Set PREFER_CRLS and SOFT_FAIL without NO_FALLBACK. Set an OCSP
+         * responder, since the test certs have no OCSP URL. */
         Set<Option> options = EnumSet.of(Option.PREFER_CRLS, Option.SOFT_FAIL);
         checker.setOptions(options);
         checker.setOcspResponder(new URI("http://127.0.0.1:12345"));
 
         /* Create CertManager and init */
-        WolfSSLCertManager cm = new WolfSSLCertManager();
+        WolfSSLCertManager cm = new NoOcspCertManager();
         cm.CertManagerLoadCA(caCert);
         checker.setCertManager(cm);
         checker.init(false);
 
-        /* check() should try OCSP (as fallback) since NO_FALLBACK not set.
-         * wolfSSL may or may not actually attempt OCSP for certs without
-         * embedded OCSP URLs - the key is the call completes without
-         * throwing in SOFT_FAIL mode. */
+        /* check() should pass without contacting the responder, since
+         * PREFER_CRLS leaves OCSP disabled in the CertManager */
         checker.check(serverCert, null);
+        assertEquals(0, checker.getSoftFailExceptions().size());
 
         cm.free();
     }

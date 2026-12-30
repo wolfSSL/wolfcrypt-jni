@@ -38,16 +38,31 @@ import java.util.Collection;
 import java.util.HashSet;
 import java.util.Set;
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.InputStream;
+import java.io.DataInputStream;
 import java.io.IOException;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.io.FileInputStream;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.Locale;
 import java.nio.file.Paths;
 import java.nio.file.Files;
 import java.nio.charset.StandardCharsets;
 import java.io.FileNotFoundException;
+import java.math.BigInteger;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.MessageDigest;
 import java.security.Security;
+import java.security.Signature;
+import java.security.spec.ECGenParameterSpec;
 import java.security.Provider;
 import java.security.KeyStore;
 import java.security.PublicKey;
@@ -71,13 +86,20 @@ import java.security.cert.CertPathValidatorException.BasicReason;
 import java.security.cert.TrustAnchor;
 import java.security.cert.X509CertSelector;
 import java.security.cert.CRL;
+import java.security.cert.X509CRL;
 import java.security.cert.CertStore;
 import java.security.cert.CollectionCertStoreParameters;
 import java.lang.IllegalArgumentException;
 import java.util.Date;
 import java.util.Calendar;
+import java.util.TimeZone;
+import java.text.SimpleDateFormat;
+import javax.security.auth.x500.X500Principal;
 
 import com.wolfssl.wolfcrypt.WolfCrypt;
+import com.wolfssl.wolfcrypt.WolfCryptError;
+import com.wolfssl.wolfcrypt.WolfCryptException;
+import com.wolfssl.wolfcrypt.WolfSSLCertManager;
 import com.wolfssl.provider.jce.WolfCryptProvider;
 import com.wolfssl.wolfcrypt.test.TimedTestWatcher;
 
@@ -103,6 +125,10 @@ public class WolfCryptPKIXCertPathValidatorTest {
     protected static String caCertDer        = null; /* ca-cert.der */
     protected static String caEccCertDer     = null; /* ca-ecc-cert.der */
     protected static String crlDer           = null; /* crl.der */
+    protected static String caEccCrl         = null; /* crl/caEccCrl.pem */
+    /* Self-signed CA with the name of ca-ecc-cert, and the CRL it signs */
+    protected static String caEcc384Cert     = null; /* ca-ecc384-cert.pem */
+    protected static String caEcc384Crl      = null; /* crl/caEcc384Crl.pem */
     protected static String crlRevoked       = null; /* crl.revoked */
 
     /* RSA-based cert chain with intermediates:
@@ -113,6 +139,11 @@ public class WolfCryptPKIXCertPathValidatorTest {
     protected static String intRsaServerCertDer = null;
     protected static String intRsaInt2CertDer   = null;
     protected static String intRsaInt1CertDer   = null;
+    protected static String intRsaInt2Crl       = null; /* crl/ca-int2.pem */
+    protected static String intRsaInt1Crl       = null; /* crl/ca-int.pem */
+    /* Root CRL revoking intermediate CA 1,
+     * crl/extra-crls/ca-int-cert-revoked.pem */
+    protected static String intRsaInt1RevokedCrl = null;
 
     /* ECC-based cert chain with intermediates:
      * server/peer: server-int-ecc-cert.pem/der
@@ -205,6 +236,12 @@ public class WolfCryptPKIXCertPathValidatorTest {
             certPre.concat("examples/certs/intermediate/ca-int-cert.pem");
         intRsaInt2CertDer =
             certPre.concat("examples/certs/intermediate/ca-int2-cert.pem");
+        intRsaInt2Crl =
+            certPre.concat("examples/certs/crl/ca-int2.pem");
+        intRsaInt1Crl =
+            certPre.concat("examples/certs/crl/ca-int.pem");
+        intRsaInt1RevokedCrl = certPre.concat(
+            "examples/certs/crl/extra-crls/ca-int-cert-revoked.pem");
 
         intEccServerCertDer =
             certPre.concat("examples/certs/intermediate/server-int-ecc-cert.der");
@@ -215,6 +252,12 @@ public class WolfCryptPKIXCertPathValidatorTest {
 
         crlDer =
             certPre.concat("examples/certs/crl/crl.der");
+        caEccCrl =
+            certPre.concat("examples/certs/crl/caEccCrl.pem");
+        caEcc384Cert =
+            certPre.concat("examples/certs/ca-ecc384-cert.pem");
+        caEcc384Crl =
+            certPre.concat("examples/certs/crl/caEcc384Crl.pem");
         crlRevoked =
             certPre.concat("examples/certs/crl/crl.revoked");
     }
@@ -446,21 +489,29 @@ public class WolfCryptPKIXCertPathValidatorTest {
     }
 
     /**
-     * Load a CRL from a file. Some CRL files carry a PEM text dump ahead
-     * of the PEM block, which not every CertificateFactory skips, so start
-     * at the PEM header when one is present.
+     * Read a file, starting at the given PEM header when one is present.
+     * Some PEM files carry a text dump ahead of the PEM block, which not
+     * every CertificateFactory skips. DER files have no header and are
+     * read whole.
      */
-    private CRL crlFromFile(CertificateFactory certFactory, String path)
+    private InputStream fileFromPemHeader(String path, String header)
         throws Exception {
 
         byte[] data = Files.readAllBytes(Paths.get(path));
         int begin = new String(data, StandardCharsets.US_ASCII)
-            .indexOf("-----BEGIN X509 CRL-----");
+            .indexOf(header);
 
         if (begin > 0) {
             data = Arrays.copyOfRange(data, begin, data.length);
         }
-        return certFactory.generateCRL(new ByteArrayInputStream(data));
+        return new ByteArrayInputStream(data);
+    }
+
+    private CRL crlFromFile(CertificateFactory certFactory, String path)
+        throws Exception {
+
+        return certFactory.generateCRL(
+            fileFromPemHeader(path, "-----BEGIN X509 CRL-----"));
     }
 
     /**
@@ -502,8 +553,8 @@ public class WolfCryptPKIXCertPathValidatorTest {
     }
 
     /**
-     * Validate a server cert with a PREFER_CRLS checker that allows OCSP
-     * fallback, SOFT_FAIL set, and no CRL source.
+     * Validate a server cert with no CRL source and a PREFER_CRLS checker
+     * that sets SOFT_FAIL but not NO_FALLBACK.
      */
     private void validatePreferCrlsFallbackSoftFailWithoutCrl(
         boolean revocationEnabled) throws Exception {
@@ -532,10 +583,8 @@ public class WolfCryptPKIXCertPathValidatorTest {
     }
 
     /**
-     * PREFER_CRLS with fallback allowed and no CRL source must not fail on
-     * a missing CRL, revocation is then determined by OCSP alone. With
-     * SOFT_FAIL an unreachable OCSP responder is not fatal, so validation
-     * should complete successfully.
+     * PREFER_CRLS with fallback allowed, SOFT_FAIL, and no CRL source must
+     * not fail on the missing CRL. Validation then skips the revocation check.
      */
     @Test
     public void testPreferCrlsFallbackWithoutCrlSoftFailPasses()
@@ -552,8 +601,8 @@ public class WolfCryptPKIXCertPathValidatorTest {
 
     /**
      * PREFER_CRLS with fallback allowed, SOFT_FAIL, no CRL source, and
-     * revocation enabled must not fail on the missing CRL, revocation is
-     * then determined only by OCSP.
+     * revocation enabled must not fail on the missing CRL. Validation then
+     * skips the revocation check.
      */
     @Test
     public void testPreferCrlsFallbackEnabledWithoutCrlSoftFailPasses()
@@ -566,6 +615,1615 @@ public class WolfCryptPKIXCertPathValidatorTest {
         }
 
         validatePreferCrlsFallbackSoftFailWithoutCrl(true);
+    }
+
+    private X509Certificate certFromFile(CertificateFactory certFactory,
+        String path) throws Exception {
+
+        return (X509Certificate)certFactory.generateCertificate(
+            fileFromPemHeader(path, "-----BEGIN CERTIFICATE-----"));
+    }
+
+    /**
+     * Validate a path against the given trust anchors, with an optional
+     * Collection CertStore and an optional wolfJCE revocation checker.
+     *
+     * @param storeContents certs and CRLs for a Collection CertStore, or
+     *        null for no CertStore. A CertStore in the list is added after
+     *        that store, in list order.
+     * @param options revocation checker options, or null for no checker
+     */
+    private void validatePath(List<X509Certificate> certs,
+        List<?> storeContents, boolean revocationEnabled,
+        Set<PKIXRevocationChecker.Option> options,
+        X509Certificate... anchorCerts) throws Exception {
+
+        validatePath((Date)null, certs, storeContents, revocationEnabled,
+            options, anchorCerts);
+    }
+
+    /**
+     * Validate a path with validatePath() at the given date.
+     *
+     * @param date validation date, or null for the current time
+     */
+    private void validatePath(Date date, List<X509Certificate> certs,
+        List<?> storeContents, boolean revocationEnabled,
+        Set<PKIXRevocationChecker.Option> options,
+        X509Certificate... anchorCerts) throws Exception {
+
+        List<Object> contents = new ArrayList<Object>();
+        List<CertStore> stores = new ArrayList<CertStore>();
+        Set<TrustAnchor> anchors = new HashSet<TrustAnchor>();
+        for (X509Certificate anchorCert : anchorCerts) {
+            anchors.add(new TrustAnchor(anchorCert, null));
+        }
+
+        CertPathValidator cpv = CertPathValidator.getInstance("PKIX", provider);
+        PKIXParameters params = new PKIXParameters(anchors);
+        params.setRevocationEnabled(revocationEnabled);
+        params.setDate(date);
+
+        if (storeContents != null) {
+            for (Object item : storeContents) {
+                if (item instanceof CertStore) {
+                    stores.add((CertStore)item);
+                }
+                else {
+                    contents.add(item);
+                }
+            }
+            params.addCertStore(collectionStore(contents.toArray()));
+            for (CertStore store : stores) {
+                params.addCertStore(store);
+            }
+        }
+
+        if (options != null) {
+            PKIXRevocationChecker rc =
+                (PKIXRevocationChecker) cpv.getRevocationChecker();
+            rc.setOptions(options);
+            params.addCertPathChecker(rc);
+        }
+
+        cpv.validate(CertificateFactory.getInstance("X.509")
+            .generateCertPath(certs), params);
+    }
+
+    /**
+     * Create a Collection CertStore. It returns CRLs in hash order, so only
+     * separate stores fix the CRL load order.
+     */
+    private static CertStore collectionStore(Object... contents)
+        throws Exception {
+
+        return CertStore.getInstance("Collection",
+            new CollectionCertStoreParameters(Arrays.asList(contents)));
+    }
+
+    /**
+     * Validate with validatePath(), expecting failure at the given index.
+     *
+     * @return the exception thrown
+     */
+    private CertPathValidatorException assertFailsAt(int index,
+        List<X509Certificate> certs, List<?> storeContents,
+        boolean revocationEnabled, Set<PKIXRevocationChecker.Option> options,
+        X509Certificate... anchorCerts) throws Exception {
+
+        return assertFailsAt(index, (Date)null, certs, storeContents,
+            revocationEnabled, options, anchorCerts);
+    }
+
+    /**
+     * Validate at the given date, expecting failure at the given index.
+     *
+     * @param date validation date, or null for the current time
+     *
+     * @return the exception thrown
+     */
+    private CertPathValidatorException assertFailsAt(int index, Date date,
+        List<X509Certificate> certs, List<?> storeContents,
+        boolean revocationEnabled, Set<PKIXRevocationChecker.Option> options,
+        X509Certificate... anchorCerts) throws Exception {
+
+        try {
+            validatePath(date, certs, storeContents, revocationEnabled,
+                options, anchorCerts);
+        } catch (CertPathValidatorException e) {
+            assertEquals("Unexpected failing cert index, options: " + options,
+                index, e.getIndex());
+            return e;
+        }
+
+        throw new AssertionError("Path validated, options: " + options);
+    }
+
+    private void assertCause(CertPathValidatorException e,
+        WolfCryptError error, BasicReason reason) {
+
+        assertTrue("Unexpected failure cause: " + e.getCause(),
+            e.getCause() instanceof WolfCryptException &&
+            ((WolfCryptException)e.getCause()).getError() == error);
+        assertEquals("Unexpected failure reason", reason, e.getReason());
+    }
+
+    /**
+     * Builds EC and RSA certificates, CRLs and OCSP responses at runtime
+     * with a minimal DER encoder. wolfJCE has no API to generate them, and
+     * no wolfSSL test certificate has a same-name CA two levels below a
+     * trust anchor.
+     */
+    private static class TestPki {
+
+        private static final byte[] ECDSA_SHA256 = {
+            0x30, 0x0A, 0x06, 0x08, 0x2A, (byte)0x86, 0x48, (byte)0xCE,
+            0x3D, 0x04, 0x03, 0x02 };
+        private static final byte[] RSA_SHA256 = {
+            0x30, 0x0D, 0x06, 0x09, 0x2A, (byte)0x86, 0x48, (byte)0x86,
+            (byte)0xF7, 0x0D, 0x01, 0x01, 0x0B, 0x05, 0x00 };
+        private static final byte[] BASIC_CONSTRAINTS =
+            { 0x06, 0x03, 0x55, 0x1D, 0x13 };
+        private static final byte[] KEY_USAGE =
+            { 0x06, 0x03, 0x55, 0x1D, 0x0F };
+        private static final byte[] SUBJECT_KEY_ID =
+            { 0x06, 0x03, 0x55, 0x1D, 0x0E };
+        private static final byte[] AUTHORITY_KEY_ID =
+            { 0x06, 0x03, 0x55, 0x1D, 0x23 };
+        private static final byte[] CRL_NUMBER =
+            { 0x06, 0x03, 0x55, 0x1D, 0x14 };
+        private static final byte[] ISSUING_DIST_POINT =
+            { 0x06, 0x03, 0x55, 0x1D, 0x1C };
+        private static final byte[] CRL_DIST_POINTS =
+            { 0x06, 0x03, 0x55, 0x1D, 0x1F };
+        private static final byte[] AUTHORITY_INFO_ACCESS =
+            { 0x06, 0x08, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x01 };
+        private static final byte[] ID_AD_OCSP =
+            { 0x06, 0x08, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01 };
+        private static final byte[] ID_PKIX_OCSP_BASIC = { 0x06, 0x09, 0x2B,
+            0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01, 0x01 };
+        private static final byte[] SHA1 = { 0x30, 0x09, 0x06, 0x05, 0x2B,
+            0x0E, 0x03, 0x02, 0x1A, 0x05, 0x00 };
+        private static final byte[] SHA256 = { 0x30, 0x0D, 0x06, 0x09, 0x60,
+            (byte)0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00 };
+        private static final byte[] TRUE = { 0x01, 0x01, (byte)0xFF };
+        private static final byte[] NONE = new byte[0];
+
+        /* KeyUsage BIT STRINGs */
+        private static final byte[] CERT_AND_CRL_SIGN =
+            { 0x03, 0x02, 0x01, 0x06 };
+        private static final byte[] DIGITAL_SIGNATURE =
+            { 0x03, 0x02, 0x07, (byte)0x80 };
+        static final byte[] CRL_SIGN_ONLY = { 0x03, 0x02, 0x01, 0x02 };
+
+        private final CertificateFactory certFactory;
+        private final long now = System.currentTimeMillis();
+        private final byte[] notBefore = utcTime(new Date(now - 259200000L));
+        private final byte[] notAfter = utcTime(new Date(now + 86400000L));
+        private long nextSerial = 1;
+
+        TestPki() throws Exception {
+            certFactory = CertificateFactory.getInstance("X.509");
+        }
+
+        static KeyPair newKeys() throws Exception {
+            KeyPairGenerator kpg = KeyPairGenerator.getInstance("EC");
+            kpg.initialize(new ECGenParameterSpec("secp256r1"));
+            return kpg.generateKeyPair();
+        }
+
+        static KeyPair newRsaKeys() throws Exception {
+            KeyPairGenerator kpg = KeyPairGenerator.getInstance("RSA");
+            kpg.initialize(2048);
+            return kpg.generateKeyPair();
+        }
+
+        /**
+         * Issue a certificate, self-signed when issuer is null.
+         */
+        X509Certificate issue(String subject, KeyPair keys,
+            X509Certificate issuer, KeyPair issuerKeys, boolean ca)
+            throws Exception {
+
+            return issue(subject, keys, issuer, issuerKeys, ca,
+                ca ? CERT_AND_CRL_SIGN : DIGITAL_SIGNATURE);
+        }
+
+        /**
+         * Issue a certificate with the given KeyUsage BIT STRING, or with no
+         * KeyUsage extension when keyUsage is null.
+         */
+        X509Certificate issue(String subject, KeyPair keys,
+            X509Certificate issuer, KeyPair issuerKeys, boolean ca,
+            byte[] keyUsage) throws Exception {
+
+            return issue(subject, keys, issuer, issuerKeys, ca, keyUsage,
+                notBefore, notAfter, NONE);
+        }
+
+        /**
+         * Issue an end-entity certificate with a CRL distribution point.
+         */
+        X509Certificate issueWithCrlUrl(String subject, KeyPair keys,
+            X509Certificate issuer, KeyPair issuerKeys, String url)
+            throws Exception {
+
+            byte[] uri = url.getBytes(StandardCharsets.US_ASCII);
+
+            /* DistributionPoint, distributionPoint [0], fullName [0],
+             * URI [6] */
+            return issue(subject, keys, issuer, issuerKeys, false,
+                DIGITAL_SIGNATURE, notBefore, notAfter,
+                extension(CRL_DIST_POINTS, false, der(0x30,
+                    der(0x30, der(0xA0, der(0xA0, der(0x86, uri)))))));
+        }
+
+        /**
+         * Issue a certificate with an OCSP responder URL.
+         */
+        X509Certificate issueWithOcspUrl(String subject, KeyPair keys,
+            X509Certificate issuer, KeyPair issuerKeys, boolean ca,
+            String url) throws Exception {
+
+            byte[] uri = url.getBytes(StandardCharsets.US_ASCII);
+
+            return issue(subject, keys, issuer, issuerKeys, ca,
+                ca ? CERT_AND_CRL_SIGN : DIGITAL_SIGNATURE, notBefore,
+                notAfter, extension(AUTHORITY_INFO_ACCESS, false, der(0x30,
+                    der(0x30, ID_AD_OCSP, der(0x86, uri)))));
+        }
+
+        /**
+         * Issue an OCSP response for a certificate under the name of its
+         * issuer, signed with the given keys, with a CertID that uses the
+         * given hash.
+         */
+        byte[] ocspResponse(X509Certificate cert, X509Certificate issuer,
+            KeyPair signerKeys, boolean revoked, String hash)
+            throws Exception {
+
+            byte[] issuerName = issuer.getSubjectX500Principal().getEncoded();
+            byte[] hourAgo = generalizedTime(new Date(now - 3600000L));
+
+            /* good [0], or revoked [1] with the revocation time */
+            byte[] single = der(0x30,
+                der(0x30, hash.equals("SHA-1") ? SHA1 : SHA256,
+                    der(0x04, MessageDigest.getInstance(hash)
+                        .digest(issuerName)),
+                    der(0x04, keyHash(issuer, hash)),
+                    der(0x02, cert.getSerialNumber().toByteArray())),
+                revoked ? der(0xA1, hourAgo) : der(0x80),
+                hourAgo,
+                der(0xA0, generalizedTime(new Date(now + 86400000L))));
+
+            /* ResponseData with responderID byName [1] */
+            byte[] responseData = der(0x30, der(0xA1, issuerName),
+                generalizedTime(new Date(now)), der(0x30, single));
+
+            return der(0x30, der(0x0A, new byte[] { 0 }),
+                der(0xA0, der(0x30, ID_PKIX_OCSP_BASIC,
+                    der(0x04, sign(responseData, signerKeys)))));
+        }
+
+        /* Hash of an EC P-256 public key, the last 65 bytes of its
+         * SubjectPublicKeyInfo, as an OCSP CertID holds it */
+        static byte[] keyHash(X509Certificate cert, String hash)
+            throws Exception {
+
+            byte[] spki = cert.getPublicKey().getEncoded();
+
+            return MessageDigest.getInstance(hash).digest(
+                Arrays.copyOfRange(spki, spki.length - 65, spki.length));
+        }
+
+        /**
+         * Issue a certificate that expired 12 hours ago.
+         */
+        X509Certificate expiredCert(String subject, KeyPair keys,
+            X509Certificate issuer, KeyPair issuerKeys, boolean ca)
+            throws Exception {
+
+            return issue(subject, keys, issuer, issuerKeys, ca,
+                ca ? CERT_AND_CRL_SIGN : DIGITAL_SIGNATURE, notBefore,
+                utcTime(new Date(now - 43200000L)), NONE);
+        }
+
+        private X509Certificate issue(String subject, KeyPair keys,
+            X509Certificate issuer, KeyPair issuerKeys, boolean ca,
+            byte[] keyUsage, byte[] validFrom, byte[] validTo,
+            byte[] extraExt) throws Exception {
+
+            X500Principal subjectName = new X500Principal(subject);
+            X500Principal issuerName = (issuer == null) ? subjectName :
+                issuer.getSubjectX500Principal();
+            KeyPair signer = (issuer == null) ? keys : issuerKeys;
+
+            byte[] tbs = der(0x30,
+                der(0xA0, der(0x02, new byte[] { 2 })),
+                der(0x02, BigInteger.valueOf(nextSerial++).toByteArray()),
+                sigAlg(signer),
+                issuerName.getEncoded(),
+                der(0x30, validFrom, validTo),
+                subjectName.getEncoded(),
+                keys.getPublic().getEncoded(),
+                der(0xA3, der(0x30,
+                    extension(BASIC_CONSTRAINTS, true,
+                        der(0x30, ca ? TRUE : NONE)),
+                    (keyUsage == null) ? NONE :
+                        extension(KEY_USAGE, true, keyUsage),
+                    extension(SUBJECT_KEY_ID, false, der(0x04, keyId(keys))),
+                    extension(AUTHORITY_KEY_ID, false,
+                        der(0x30, der(0x80, keyId(signer)))),
+                    extraExt)));
+
+            return (X509Certificate)certFactory.generateCertificate(
+                new ByteArrayInputStream(sign(tbs, signer)));
+        }
+
+        /**
+         * Issue a CRL that revokes the given certificates.
+         */
+        X509CRL crl(X509Certificate issuer, KeyPair issuerKeys,
+            X509Certificate... revoked) throws Exception {
+
+            return crl(issuer, issuerKeys, 1, revoked);
+        }
+
+        /**
+         * Issue a numbered CRL that revokes the given certificates.
+         */
+        X509CRL crl(X509Certificate issuer, KeyPair issuerKeys, int number,
+            X509Certificate... revoked) throws Exception {
+
+            return buildCrl(issuer, issuerKeys, number, notBefore, notAfter,
+                NONE, revoked);
+        }
+
+        /**
+         * Issue a numbered CRL for one partition, with the critical
+         * issuingDistributionPoint extension that RFC 5280 requires.
+         */
+        X509CRL partitionedCrl(X509Certificate issuer, KeyPair issuerKeys,
+            int number) throws Exception {
+
+            byte[] uri = "http://crl.example.com/1.crl".getBytes(
+                StandardCharsets.US_ASCII);
+
+            /* distributionPoint [0], fullName [0], URI [6] */
+            return buildCrl(issuer, issuerKeys, number, notBefore, notAfter,
+                extension(ISSUING_DIST_POINT, true,
+                    der(0x30, der(0xA0, der(0xA0, der(0x86, uri))))));
+        }
+
+        /**
+         * Issue a CRL that revokes the given certificates and was current
+         * from two days ago until one day ago.
+         */
+        X509CRL expiredCrl(X509Certificate issuer, KeyPair issuerKeys,
+            X509Certificate... revoked) throws Exception {
+
+            return buildCrl(issuer, issuerKeys, 1,
+                utcTime(new Date(now - 172800000L)),
+                utcTime(new Date(now - 86400000L)), NONE, revoked);
+        }
+
+        private X509CRL buildCrl(X509Certificate issuer, KeyPair issuerKeys,
+            int number, byte[] thisUpdate, byte[] nextUpdate, byte[] extraExt,
+            X509Certificate... revoked) throws Exception {
+
+            List<byte[]> entries = new ArrayList<byte[]>();
+
+            for (X509Certificate cert : revoked) {
+                entries.add(der(0x30,
+                    der(0x02, cert.getSerialNumber().toByteArray()),
+                    thisUpdate));
+            }
+
+            byte[] tbs = der(0x30,
+                der(0x02, new byte[] { 1 }),
+                sigAlg(issuerKeys),
+                issuer.getSubjectX500Principal().getEncoded(),
+                thisUpdate,
+                nextUpdate,
+                entries.isEmpty() ? NONE :
+                    der(0x30, entries.toArray(new byte[0][])),
+                der(0xA0, der(0x30,
+                    extension(AUTHORITY_KEY_ID, false,
+                        der(0x30, der(0x80, keyId(issuerKeys)))),
+                    extension(CRL_NUMBER, false,
+                        der(0x02, BigInteger.valueOf(number).toByteArray())),
+                    extraExt)));
+
+            return (X509CRL)certFactory.generateCRL(
+                new ByteArrayInputStream(sign(tbs, issuerKeys)));
+        }
+
+        private static boolean isRsa(KeyPair keys) {
+            return "RSA".equals(keys.getPublic().getAlgorithm());
+        }
+
+        private static byte[] sigAlg(KeyPair signer) {
+            return isRsa(signer) ? RSA_SHA256 : ECDSA_SHA256;
+        }
+
+        private static byte[] sign(byte[] tbs, KeyPair signer)
+            throws Exception {
+
+            Signature sig = Signature.getInstance(isRsa(signer) ?
+                "SHA256withRSA" : "SHA256withECDSA");
+            sig.initSign(signer.getPrivate());
+            sig.update(tbs);
+
+            /* BIT STRING with no unused bits */
+            return der(0x30, tbs, sigAlg(signer),
+                der(0x03, new byte[] { 0 }, sig.sign()));
+        }
+
+        private static byte[] extension(byte[] oid, boolean critical,
+            byte[] value) {
+
+            return der(0x30, oid, critical ? TRUE : NONE, der(0x04, value));
+        }
+
+        /* First 20 bytes of the SHA-256 of the public key */
+        private static byte[] keyId(KeyPair keys) throws Exception {
+            byte[] hash = MessageDigest.getInstance("SHA-256").digest(
+                keys.getPublic().getEncoded());
+            return Arrays.copyOf(hash, 20);
+        }
+
+        private static byte[] utcTime(Date date) {
+            return time(0x17, "yyMMddHHmmss'Z'", date);
+        }
+
+        private static byte[] generalizedTime(Date date) {
+            return time(0x18, "yyyyMMddHHmmss'Z'", date);
+        }
+
+        private static byte[] time(int tag, String pattern, Date date) {
+            SimpleDateFormat fmt = new SimpleDateFormat(pattern, Locale.ROOT);
+            fmt.setTimeZone(TimeZone.getTimeZone("UTC"));
+            return der(tag,
+                fmt.format(date).getBytes(StandardCharsets.US_ASCII));
+        }
+
+        /* Encode one DER element with lengths up to 0xFFFF */
+        private static byte[] der(int tag, byte[]... parts) {
+            ByteArrayOutputStream content = new ByteArrayOutputStream();
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] body = null;
+
+            for (byte[] part : parts) {
+                content.write(part, 0, part.length);
+            }
+            body = content.toByteArray();
+
+            out.write(tag);
+            if (body.length > 0xFF) {
+                out.write(0x82);
+                out.write(body.length >> 8);
+            }
+            else if (body.length > 0x7F) {
+                out.write(0x81);
+            }
+            out.write(body.length & 0xFF);
+            out.write(body, 0, body.length);
+
+            return out.toByteArray();
+        }
+    }
+
+    /**
+     * The revocation checker must leave a self-signed CA that is not a trust
+     * anchor untrusted when the CA sits between a leaf it issued and a cert
+     * the anchor issued.
+     */
+    @Test
+    public void testRevocationCheckerRejectsUntrustedCaInPath()
+        throws Exception {
+
+        CertificateFactory certFactory =
+            CertificateFactory.getInstance("X.509");
+        X509Certificate anchorCert = certFromFile(certFactory, caCertDer);
+        X509Certificate leaf = certFromFile(certFactory, serverEccDer);
+        X509Certificate untrustedCa = certFromFile(certFactory, caEccCertDer);
+        X509Certificate anchored = certFromFile(certFactory, serverCertDer);
+        Set<PKIXRevocationChecker.Option> softFail =
+            EnumSet.of(PKIXRevocationChecker.Option.SOFT_FAIL);
+        Set<PKIXRevocationChecker.Option> noOptions =
+            EnumSet.noneOf(PKIXRevocationChecker.Option.class);
+
+        /* Same options accept each cert by itself under its own CA */
+        validatePath(Arrays.asList(anchored), null, false, softFail,
+            anchorCert);
+        validatePath(Arrays.asList(leaf), null, false, softFail, untrustedCa);
+
+        assertFailsAt(1, Arrays.asList(leaf, untrustedCa, anchored), null,
+            false, softFail, anchorCert);
+
+        /* Without SOFT_FAIL, a repeated untrusted CA must fail too. These
+         * certs have no OCSP URL, and native wolfSSL 5.9.2 rejects such
+         * certs, so this check runs only where the anchored cert passes */
+        if (WolfCrypt.OcspEnabled() &&
+            validateWithOcsp(Arrays.asList(anchored), anchorCert) == null) {
+            assertFailsAt(2,
+                Arrays.asList(leaf, untrustedCa, untrustedCa, anchored), null,
+                false, noOptions, anchorCert);
+
+            /* Likewise with the anchored cert repeated ahead of the CA */
+            assertFailsAt(2,
+                Arrays.asList(leaf, anchored, untrustedCa, anchored), null,
+                false, noOptions, anchorCert);
+        }
+    }
+
+    /**
+     * Validate a path with an OCSP-primary checker and default options.
+     *
+     * @return the exception thrown, or null if the path validated
+     */
+    private CertPathValidatorException validateWithOcsp(
+        List<X509Certificate> certs, X509Certificate anchorCert)
+        throws Exception {
+
+        CertPathValidator cpv = CertPathValidator.getInstance("PKIX", provider);
+        PKIXParameters params = new PKIXParameters(
+            Collections.singleton(new TrustAnchor(anchorCert, null)));
+
+        params.setRevocationEnabled(false);
+        params.addCertPathChecker(
+            (PKIXRevocationChecker)cpv.getRevocationChecker());
+        try {
+            cpv.validate(CertificateFactory.getInstance("X.509")
+                .generateCertPath(certs), params);
+        } catch (CertPathValidatorException e) {
+            return e;
+        }
+        return null;
+    }
+
+    /**
+     * Route OCSP requests for a cert to a response. A CertID holds the key
+     * hash of the cert's issuer, which picks the route. Native wolfSSL makes
+     * CertIDs with SHA-1, or with SHA-256 when built without SHA-1 or with
+     * WC_ASN_HASH_SHA256, so add a route for each.
+     */
+    private static void routeOcsp(LoopbackServer server, TestPki pki,
+        X509Certificate cert, X509Certificate issuer, KeyPair signerKeys,
+        boolean revoked) throws Exception {
+
+        for (String hash : Arrays.asList("SHA-1", "SHA-256")) {
+            server.route(TestPki.keyHash(issuer, hash),
+                pki.ocspResponse(cert, issuer, signerKeys, revoked, hash));
+        }
+    }
+
+    /**
+     * An OCSP-primary checker verifies the response for a cert issued by a
+     * path intermediate, which native wolfSSL finds in the CertManager that
+     * the validator shares with the checker.
+     */
+    @Test(timeout = 60000)
+    public void testOcspResponseFromPathIntermediate() throws Exception {
+
+        if (!WolfCrypt.OcspEnabled()) {
+            System.out.println(
+                "OCSP response test skipped, OCSP not compiled in");
+            return;
+        }
+
+        TestPki pki = new TestPki();
+        KeyPair rootKeys = TestPki.newKeys();
+        KeyPair issuingKeys = TestPki.newKeys();
+        KeyPair leafKeys = TestPki.newKeys();
+        KeyPair otherKeys = TestPki.newKeys();
+        LoopbackServer server =
+            new LoopbackServer("application/ocsp-response");
+        CertPathValidatorException e = null;
+
+        X509Certificate root = pki.issue("CN=Test Root", rootKeys, null, null,
+            true);
+        X509Certificate issuing = pki.issueWithOcspUrl("CN=Test Issuing CA",
+            issuingKeys, root, rootKeys, true, server.url());
+        X509Certificate leaf = pki.issueWithOcspUrl("CN=Test Leaf", leafKeys,
+            issuing, issuingKeys, false, server.url());
+        List<X509Certificate> path = Arrays.asList(leaf, issuing);
+
+        routeOcsp(server, pki, issuing, root, rootKeys, false);
+        routeOcsp(server, pki, leaf, issuing, issuingKeys, false);
+        server.start();
+
+        try {
+            e = validateWithOcsp(path, root);
+            assertNull("Path failed: " + e, e);
+            assertEquals(2, server.requests());
+
+            routeOcsp(server, pki, leaf, issuing, issuingKeys, true);
+            e = validateWithOcsp(path, root);
+            assertNotNull("Revoked leaf validated", e);
+            assertEquals(BasicReason.REVOKED, e.getReason());
+
+            /* A response under the issuing CA's name, signed by another
+             * key */
+            routeOcsp(server, pki, leaf, issuing, otherKeys, false);
+            e = validateWithOcsp(path, root);
+            assertNotNull("Forged response accepted", e);
+            assertEquals(BasicReason.UNDETERMINED_REVOCATION_STATUS,
+                e.getReason());
+        } finally {
+            server.close();
+        }
+    }
+
+    /**
+     * CRLs from intermediates that only the path holds must load and let
+     * the chain validate, and a root CRL that revokes intermediate CA 1 must
+     * fail the chain at that CA. Covers default revocation and PREFER_CRLS
+     * checkers with NO_FALLBACK, with SOFT_FAIL, and with neither.
+     */
+    @Test
+    public void testIntermediateIssuedCrls() throws Exception {
+
+        if (!WolfCrypt.CrlEnabled()) {
+            System.out.println(
+                "Intermediate CRL test skipped, CRL not compiled in");
+            return;
+        }
+
+        CertificateFactory certFactory =
+            CertificateFactory.getInstance("X.509");
+        X509Certificate anchorCert = certFromFile(certFactory, caCertDer);
+        List<X509Certificate> chain = Arrays.asList(
+            certFromFile(certFactory, intRsaServerCertDer),
+            certFromFile(certFactory, intRsaInt2CertDer),
+            certFromFile(certFactory, intRsaInt1CertDer));
+        List<CRL> crls = Arrays.asList(crlFromFile(certFactory, crlDer),
+            crlFromFile(certFactory, intRsaInt1Crl),
+            crlFromFile(certFactory, intRsaInt2Crl));
+        List<CRL> revokedInt1Crls = Arrays.asList(
+            crlFromFile(certFactory, intRsaInt1RevokedCrl),
+            crlFromFile(certFactory, intRsaInt1Crl),
+            crlFromFile(certFactory, intRsaInt2Crl));
+
+        List<Set<PKIXRevocationChecker.Option>> optionSets =
+            new ArrayList<Set<PKIXRevocationChecker.Option>>(
+                Arrays.<Set<PKIXRevocationChecker.Option>>asList(null,
+                    EnumSet.of(PKIXRevocationChecker.Option.PREFER_CRLS,
+                        PKIXRevocationChecker.Option.NO_FALLBACK),
+                    EnumSet.of(PKIXRevocationChecker.Option.PREFER_CRLS,
+                        PKIXRevocationChecker.Option.SOFT_FAIL)));
+
+        /* Without NO_FALLBACK or SOFT_FAIL, check() needs native OCSP */
+        if (WolfCrypt.OcspEnabled()) {
+            optionSets.add(
+                EnumSet.of(PKIXRevocationChecker.Option.PREFER_CRLS));
+        }
+
+        for (Set<PKIXRevocationChecker.Option> options : optionSets) {
+            validatePath(chain, crls, true, options, anchorCert);
+            assertCause(assertFailsAt(2, chain, revokedInt1Crls, true,
+                options, anchorCert), WolfCryptError.CRL_CERT_REVOKED,
+                BasicReason.REVOKED);
+        }
+    }
+
+    /**
+     * A CertStore CA verifies only CRL signatures, never a cert in the path,
+     * even when the CA itself verifies from a trust anchor.
+     */
+    @Test
+    public void testCertStoreCaNotUsedForPath() throws Exception {
+
+        if (!WolfCrypt.CrlEnabled()) {
+            System.out.println(
+                "CertStore CA test skipped, CRL not compiled in");
+            return;
+        }
+
+        CertificateFactory certFactory =
+            CertificateFactory.getInstance("X.509");
+        X509Certificate anchorCert = certFromFile(certFactory, caCertDer);
+        X509Certificate anchored = certFromFile(certFactory, serverCertDer);
+        X509Certificate eccCa = certFromFile(certFactory, caEccCertDer);
+        X509Certificate eccLeaf = certFromFile(certFactory, serverEccDer);
+        X509Certificate int1 = certFromFile(certFactory, intRsaInt1CertDer);
+        X509Certificate int2 = certFromFile(certFactory, intRsaInt2CertDer);
+        List<Object> eccStore = Arrays.<Object>asList(eccCa,
+            crlFromFile(certFactory, crlDer),
+            crlFromFile(certFactory, caEccCrl));
+        List<Object> int1Store = Arrays.<Object>asList(int1,
+            crlFromFile(certFactory, crlDer),
+            crlFromFile(certFactory, intRsaInt1Crl));
+
+        /* ca-ecc-cert is self-signed, outside the trust anchors */
+        validatePath(Arrays.asList(eccLeaf), eccStore, true, null, anchorCert,
+            eccCa);
+        assertCause(assertFailsAt(0, Arrays.asList(eccLeaf, anchored),
+            eccStore, true, null, anchorCert), WolfCryptError.ASN_NO_SIGNER_E,
+                BasicReason.UNSPECIFIED);
+
+        /* ca-int-cert chains to ca-cert */
+        validatePath(Arrays.asList(int2, int1), int1Store, true, null,
+            anchorCert);
+        assertCause(assertFailsAt(0, Arrays.asList(int2, anchored), int1Store,
+            true, null, anchorCert), WolfCryptError.ASN_NO_SIGNER_E,
+                BasicReason.UNSPECIFIED);
+    }
+
+    /**
+     * wolfJCE uses a CRL only after its signer verifies from a trust anchor,
+     * and ignores an unverified CRL from an issuer outside the path. An
+     * unverified CRL from an issuer in the path may revoke a cert that the
+     * verified CRLs leave valid, so revocation status is undetermined.
+     */
+    @Test
+    public void testCrlWithUnverifiedSigner() throws Exception {
+
+        if (!WolfCrypt.CrlEnabled()) {
+            System.out.println(
+                "CRL signer test skipped, CRL not compiled in");
+            return;
+        }
+
+        CertificateFactory certFactory =
+            CertificateFactory.getInstance("X.509");
+        X509Certificate anchorCert = certFromFile(certFactory, caCertDer);
+        X509Certificate anchored = certFromFile(certFactory, serverCertDer);
+        X509Certificate eccCa = certFromFile(certFactory, caEccCertDer);
+        X509Certificate eccLeaf = certFromFile(certFactory, serverEccDer);
+        X509Certificate sameNameCa = certFromFile(certFactory, caEcc384Cert);
+        CRL eccCrl = crlFromFile(certFactory, caEccCrl);
+        CRL sameNameCrl = crlFromFile(certFactory, caEcc384Crl);
+
+        validatePath(Arrays.asList(anchored),
+            Arrays.asList(crlFromFile(certFactory, crlDer), eccCrl), true,
+            null, anchorCert);
+
+        validatePath(Arrays.asList(eccLeaf), Arrays.asList(eccCrl), true,
+            null, eccCa);
+        assertCause(assertFailsAt(0, Arrays.asList(eccLeaf),
+            Arrays.<Object>asList(sameNameCa, sameNameCrl), true, null, eccCa),
+            WolfCryptError.CRL_MISSING,
+                BasicReason.UNDETERMINED_REVOCATION_STATUS);
+
+        /* SOFT_FAIL leaves the undetermined status in place */
+        List<Set<PKIXRevocationChecker.Option>> optionSets =
+            Arrays.<Set<PKIXRevocationChecker.Option>>asList(null,
+                EnumSet.of(PKIXRevocationChecker.Option.PREFER_CRLS,
+                    PKIXRevocationChecker.Option.SOFT_FAIL),
+                EnumSet.of(PKIXRevocationChecker.Option.PREFER_CRLS,
+                    PKIXRevocationChecker.Option.NO_FALLBACK,
+                    PKIXRevocationChecker.Option.SOFT_FAIL));
+
+        for (Set<PKIXRevocationChecker.Option> options : optionSets) {
+            assertEquals(BasicReason.UNDETERMINED_REVOCATION_STATUS,
+                assertFailsAt(0, Arrays.asList(eccLeaf),
+                    Arrays.<Object>asList(eccCrl, sameNameCa, sameNameCrl),
+                    true, options, eccCa).getReason());
+        }
+    }
+
+    /**
+     * A CRL signed by a CertStore CA two levels below the trust anchor, with
+     * the same name as an intermediate in the path, loads only after the
+     * CertStore CA between them loads, and never when the root revokes that
+     * CA or a CRL from that CA never loads.
+     */
+    @Test
+    public void testCrlSignerTwoLevelsBelowAnchor() throws Exception {
+
+        if (!WolfCrypt.CrlEnabled()) {
+            System.out.println(
+                "Two-level CRL signer test skipped, CRL not compiled in");
+            return;
+        }
+
+        TestPki pki = new TestPki();
+        KeyPair rootKeys = TestPki.newKeys();
+        KeyPair issuingKeys = TestPki.newKeys();
+        KeyPair leafKeys = TestPki.newKeys();
+        KeyPair storeCaKeys = TestPki.newKeys();
+        KeyPair signerKeys = TestPki.newKeys();
+        KeyPair otherKeys = TestPki.newKeys();
+        KeyPair rolloverKeys = TestPki.newKeys();
+
+        X509Certificate root = pki.issue("CN=Test Root", rootKeys, null, null,
+            true);
+        X509Certificate issuing = pki.issue("CN=Test Issuing CA", issuingKeys,
+            root, rootKeys, true);
+        X509Certificate leaf = pki.issue("CN=Test Leaf", leafKeys, issuing,
+            issuingKeys, false);
+
+        /* CertStore only: a CA under the root, and under it a CRL signer
+         * with the name of the issuing CA */
+        X509Certificate storeCa = pki.issue("CN=Test Store CA", storeCaKeys,
+            root, rootKeys, true);
+        X509Certificate signer = pki.issue("CN=Test Issuing CA", signerKeys,
+            storeCa, storeCaKeys, true);
+
+        List<X509Certificate> path = Arrays.asList(leaf, issuing);
+        X509CRL rootCrl = pki.crl(root, rootKeys);
+        X509CRL storeCaCrl = pki.crl(storeCa, storeCaKeys);
+
+        /* The signer loads in the second pass, and its CRL clears the leaf */
+        validatePath(path, Arrays.<Object>asList(storeCa, signer, rootCrl,
+            storeCaCrl, pki.crl(signer, signerKeys)), true, null, root);
+
+        /* A signer CRL that revokes the leaf fails it */
+        assertCause(assertFailsAt(0, path, Arrays.<Object>asList(storeCa,
+            signer, rootCrl, storeCaCrl, pki.crl(signer, signerKeys, leaf)),
+            true, null, root), WolfCryptError.CRL_CERT_REVOKED,
+                BasicReason.REVOKED);
+
+        /* A revoked CertStore CA blocks the CRL signer below it */
+        assertCause(assertFailsAt(0, path, Arrays.<Object>asList(storeCa,
+            signer, pki.crl(root, rootKeys, storeCa), storeCaCrl,
+            pki.crl(signer, signerKeys)), true, null, root),
+            WolfCryptError.CRL_MISSING,
+                BasicReason.UNDETERMINED_REVOCATION_STATUS);
+
+        /* A CertStore CA CRL from an unknown key leaves the signer's
+         * revocation status undetermined */
+        assertEquals(BasicReason.UNDETERMINED_REVOCATION_STATUS,
+            assertFailsAt(0, path, Arrays.<Object>asList(storeCa, signer,
+                rootCrl, storeCaCrl, pki.crl(storeCa, otherKeys),
+                pki.crl(signer, signerKeys)), true, null, root).getReason());
+
+        /* A rollover CA with the root's name and no CRL of its own still
+         * lets the signer below it load */
+        X509Certificate rollover = pki.issue("CN=Test Root", rolloverKeys,
+            root, rootKeys, true);
+        X509Certificate rolledSigner = pki.issue("CN=Test Issuing CA",
+            signerKeys, rollover, rolloverKeys, true);
+        validatePath(path, Arrays.<Object>asList(rollover, rolledSigner,
+            rootCrl, pki.crl(rolledSigner, signerKeys)), true, null, root);
+    }
+
+    /* Serves HTTP on a loopback port until closed. A request gets the body
+     * of the newest route whose key occurs in the request body. */
+    private static final class LoopbackServer implements Runnable {
+
+        private final ServerSocket socket;
+        private final String contentType;
+        private final List<byte[][]> routes = new ArrayList<byte[][]>();
+        private final AtomicInteger requests = new AtomicInteger();
+
+        LoopbackServer(String contentType) throws IOException {
+            this.contentType = contentType;
+            this.socket = new ServerSocket(0, 1,
+                InetAddress.getByName("127.0.0.1"));
+        }
+
+        void start() {
+            Thread thread = new Thread(this);
+            thread.setDaemon(true);
+            thread.start();
+        }
+
+        String url() {
+            return "http://127.0.0.1:" + socket.getLocalPort() + "/";
+        }
+
+        int requests() {
+            return requests.get();
+        }
+
+        void close() throws IOException {
+            socket.close();
+        }
+
+        synchronized void route(byte[] key, byte[] body) {
+            routes.add(0, new byte[][] { key, body });
+        }
+
+        private synchronized byte[] body(byte[] request) {
+            for (byte[][] route : routes) {
+                if (contains(request, route[0])) {
+                    return route[1];
+                }
+            }
+            return new byte[0];
+        }
+
+        private static boolean contains(byte[] data, byte[] part) {
+            for (int i = 0; i + part.length <= data.length; i++) {
+                if (Arrays.equals(part,
+                    Arrays.copyOfRange(data, i, i + part.length))) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /* Read an HTTP request and return its body */
+        private static byte[] readBody(InputStream in) throws IOException {
+            StringBuilder head = new StringBuilder();
+            byte[] body = null;
+            int at = 0;
+            int b = 0;
+
+            while (head.indexOf("\r\n\r\n") < 0 && (b = in.read()) != -1) {
+                head.append((char)b);
+            }
+            at = head.toString().toLowerCase(Locale.ROOT)
+                .indexOf("content-length:");
+            body = new byte[(at < 0) ? 0 : Integer.parseInt(
+                head.substring(at + 15, head.indexOf("\r\n", at)).trim())];
+            new DataInputStream(in).readFully(body);
+            return body;
+        }
+
+        @Override
+        public void run() {
+            while (!socket.isClosed()) {
+                try (Socket conn = socket.accept()) {
+                    conn.setSoTimeout(10000);
+                    byte[] body = body(readBody(conn.getInputStream()));
+                    OutputStream out = conn.getOutputStream();
+
+                    requests.incrementAndGet();
+                    out.write(("HTTP/1.0 200 OK\r\nContent-Type: " +
+                        contentType + "\r\nContent-Length: " + body.length +
+                        "\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+                    out.write(body);
+                    out.flush();
+                } catch (IOException e) {
+                    /* Serve the next request, or stop once closed */
+                    continue;
+                }
+            }
+        }
+    }
+
+    /**
+     * A CRL that native wolfSSL fetches from the distribution point of a
+     * cert covers that cert when the CertStore list holds no CRL from its
+     * issuer.
+     */
+    @Test(timeout = 60000)
+    public void testCrlFromDistributionPoint() throws Exception {
+
+        if (!WolfCrypt.CrlEnabled()) {
+            System.out.println(
+                "CRL distribution point test skipped, CRL not compiled in");
+            return;
+        }
+
+        TestPki pki = new TestPki();
+        KeyPair rootKeys = TestPki.newKeys();
+        KeyPair issuingKeys = TestPki.newKeys();
+        KeyPair leafKeys = TestPki.newKeys();
+
+        X509Certificate root = pki.issue("CN=Test Root", rootKeys, null, null,
+            true);
+        X509Certificate issuing = pki.issue("CN=Test Issuing CA", issuingKeys,
+            root, rootKeys, true);
+        LoopbackServer server = new LoopbackServer("application/pkix-crl");
+        server.route(new byte[0], pki.crl(issuing, issuingKeys).getEncoded());
+        server.start();
+
+        try {
+            X509Certificate leaf = pki.issueWithCrlUrl("CN=Test Leaf",
+                leafKeys, issuing, issuingKeys, server.url() + "ca.crl");
+
+            /* Native wolfSSL fetches CRLs only when built with HAVE_CRL_IO */
+            WolfSSLCertManager cm = new WolfSSLCertManager();
+            try {
+                cm.CertManagerLoadCA(root);
+                cm.CertManagerLoadCA(issuing);
+                cm.CertManagerEnableCRL(WolfCrypt.WOLFSSL_CRL_CHECK);
+                cm.CertManagerVerify(leaf);
+            } catch (WolfCryptException e) {
+                /* The request count shows whether native fetched a CRL */
+            } finally {
+                cm.free();
+            }
+            if (server.requests() == 0) {
+                System.out.println("CRL distribution point test skipped, " +
+                    "native wolfSSL does not fetch CRLs");
+                return;
+            }
+
+            validatePath(Arrays.asList(leaf, issuing),
+                Arrays.<Object>asList(pki.crl(root, rootKeys)), true, null,
+                root);
+        } finally {
+            server.close();
+        }
+    }
+
+    /**
+     * With a date override, a path cert or CertStore CRL signer that has
+     * since expired still needs a current CRL from its issuer. Native wolfSSL
+     * before 5.9.6 skips the CRL check for a cert outside its validity
+     * period.
+     */
+    @Test
+    public void testCrlCheckWithDateOverride() throws Exception {
+
+        if (!WolfCrypt.CrlEnabled()) {
+            System.out.println(
+                "Date override CRL test skipped, CRL not compiled in");
+            return;
+        }
+
+        TestPki pki = new TestPki();
+        KeyPair rootKeys = TestPki.newKeys();
+        KeyPair issuingKeys = TestPki.newKeys();
+        KeyPair leafKeys = TestPki.newKeys();
+        KeyPair root2Keys = TestPki.newKeys();
+        KeyPair signerKeys = TestPki.newKeys();
+
+        X509Certificate root = pki.issue("CN=Test Root", rootKeys, null, null,
+            true);
+        X509Certificate issuing = pki.issue("CN=Test Issuing CA", issuingKeys,
+            root, rootKeys, true);
+        X509Certificate leaf = pki.expiredCert("CN=Test Leaf", leafKeys,
+            issuing, issuingKeys, false);
+
+        List<X509Certificate> path = Arrays.asList(leaf, issuing);
+        X509CRL rootCrl = pki.crl(root, rootKeys);
+
+        /* 36 hours ago, while the leaf and the expired CRL were valid */
+        Date date = new Date(System.currentTimeMillis() - 129600000L);
+
+        validatePath(date, path, Arrays.<Object>asList(rootCrl,
+            pki.crl(issuing, issuingKeys)), true, null, root);
+        assertEquals(BasicReason.REVOKED, assertFailsAt(0, date, path,
+            Arrays.<Object>asList(rootCrl, pki.crl(issuing, issuingKeys, leaf)),
+            true, null, root).getReason());
+
+        /* wolfJCE skips the expired CRL, so no CRL from the issuer loads */
+        assertEquals(BasicReason.UNDETERMINED_REVOCATION_STATUS,
+            assertFailsAt(0, date, path, Arrays.<Object>asList(rootCrl,
+                pki.expiredCrl(issuing, issuingKeys, leaf)), true, null,
+                root).getReason());
+
+        /* An expired CRL signer with the issuing CA's name, under a second
+         * trust anchor */
+        X509Certificate root2 = pki.issue("CN=Test Root 2", root2Keys, null,
+            null, true);
+        X509Certificate signer = pki.expiredCert("CN=Test Issuing CA",
+            signerKeys, root2, root2Keys, true);
+        X509CRL signerCrl = pki.crl(signer, signerKeys);
+
+        validatePath(date, path, Arrays.<Object>asList(signer, rootCrl,
+            pki.crl(root2, root2Keys), signerCrl), true, null, root, root2);
+        assertEquals(BasicReason.UNDETERMINED_REVOCATION_STATUS,
+            assertFailsAt(0, date, path, Arrays.<Object>asList(signer,
+                rootCrl, signerCrl), true, null, root, root2).getReason());
+    }
+
+    /**
+     * A CertStore cert signs no usable CRL unless it is a CA whose key usage
+     * allows keyCertSign, although native wolfSSL would accept its CRL.
+     */
+    @Test
+    public void testDelegatedCrlSignerUnusable() throws Exception {
+
+        if (!WolfCrypt.CrlEnabled()) {
+            System.out.println(
+                "Delegated CRL signer test skipped, CRL not compiled in");
+            return;
+        }
+
+        TestPki pki = new TestPki();
+        KeyPair rootKeys = TestPki.newKeys();
+        KeyPair issuingKeys = TestPki.newKeys();
+        KeyPair leafKeys = TestPki.newKeys();
+        KeyPair signerKeys = TestPki.newKeys();
+
+        X509Certificate root = pki.issue("CN=Test Root", rootKeys, null, null,
+            true);
+        X509Certificate issuing = pki.issue("CN=Test Issuing CA", issuingKeys,
+            root, rootKeys, true);
+        X509Certificate leaf = pki.issue("CN=Test Leaf", leafKeys, issuing,
+            issuingKeys, false);
+
+        List<X509Certificate> path = Arrays.asList(leaf, issuing);
+        X509CRL rootCrl = pki.crl(root, rootKeys);
+        X509CRL issuingCrl = pki.crl(issuing, issuingKeys);
+
+        validatePath(path, Arrays.<Object>asList(rootCrl, issuingCrl), true,
+            null, root);
+
+        /* Signers with the issuing CA's name and a newer CRL: a non-CA with
+         * no KeyUsage, and a CA with only cRLSign */
+        List<X509Certificate> signers = Arrays.asList(
+            pki.issue("CN=Test Issuing CA", signerKeys, root, rootKeys, false,
+                null),
+            pki.issue("CN=Test Issuing CA", signerKeys, root, rootKeys, true,
+                TestPki.CRL_SIGN_ONLY));
+
+        for (X509Certificate signer : signers) {
+            assertEquals("Signer basicConstraints: " +
+                signer.getBasicConstraints(),
+                BasicReason.UNDETERMINED_REVOCATION_STATUS,
+                assertFailsAt(0, path, Arrays.<Object>asList(signer, rootCrl,
+                    issuingCrl, pki.crl(signer, signerKeys, 2)), true, null,
+                    root).getReason());
+        }
+    }
+
+    /**
+     * jdk.certpath.disabledAlgorithms applies to CertStore CRL signers and
+     * to CRLs. A CRL from a disabled signer leaves the revocation status of
+     * certs from its issuer undetermined. wolfJCE skips a CRL with a
+     * disabled signature algorithm, current or expired.
+     */
+    @Test
+    public void testCrlSignerAlgorithmConstraints() throws Exception {
+
+        String property = "jdk.certpath.disabledAlgorithms";
+        String origProperty = Security.getProperty(property);
+
+        if (!WolfCrypt.CrlEnabled()) {
+            System.out.println(
+                "CRL signer constraints test skipped, CRL not compiled in");
+            return;
+        }
+
+        TestPki pki = new TestPki();
+        KeyPair rootKeys = TestPki.newKeys();
+        KeyPair issuingKeys = TestPki.newKeys();
+        KeyPair leafKeys = TestPki.newKeys();
+        KeyPair signerKeys = TestPki.newRsaKeys();
+
+        X509Certificate root = pki.issue("CN=Test Root", rootKeys, null, null,
+            true);
+        X509Certificate issuing = pki.issue("CN=Test Issuing CA", issuingKeys,
+            root, rootKeys, true);
+        X509Certificate leaf = pki.issue("CN=Test Leaf", leafKeys, issuing,
+            issuingKeys, false);
+
+        /* CertStore only: an RSA CRL signer with the issuing CA's name */
+        X509Certificate signer = pki.issue("CN=Test Issuing CA", signerKeys,
+            root, rootKeys, true);
+        List<X509Certificate> path = Arrays.asList(leaf, issuing);
+        List<Object> store = Arrays.<Object>asList(signer,
+            pki.crl(root, rootKeys), pki.crl(signer, signerKeys));
+
+        try {
+            Security.setProperty(property, "");
+            validatePath(path, store, true, null, root);
+
+            /* The key size disables the signer, SHA256withRSA its CRL */
+            for (String disabled :
+                Arrays.asList("RSA keySize < 3072", "SHA256withRSA")) {
+                Security.setProperty(property, disabled);
+                assertEquals("Disabled: " + disabled,
+                    BasicReason.UNDETERMINED_REVOCATION_STATUS,
+                    assertFailsAt(0, path, store, true, null, root)
+                        .getReason());
+            }
+
+            /* A usable CRL from the issuing CA covers the leaf */
+            for (X509CRL rsaCrl : Arrays.asList(pki.crl(signer, signerKeys),
+                pki.expiredCrl(signer, signerKeys))) {
+                validatePath(path, Arrays.<Object>asList(signer,
+                    pki.crl(root, rootKeys), pki.crl(issuing, issuingKeys),
+                    rsaCrl), true, null, root);
+            }
+        } finally {
+            Security.setProperty(property,
+                (origProperty == null) ? "" : origProperty);
+        }
+    }
+
+    /**
+     * A trust anchor whose key jdk.certpath.disabledAlgorithms disables
+     * vouches for no CertStore CRL signer and signs no usable CRL. A path
+     * that ends at it fails with ALGORITHM_CONSTRAINED.
+     */
+    @Test
+    public void testCrlFromDisabledTrustAnchor() throws Exception {
+
+        String property = "jdk.certpath.disabledAlgorithms";
+        String origProperty = Security.getProperty(property);
+
+        if (!WolfCrypt.CrlEnabled()) {
+            System.out.println(
+                "Disabled anchor CRL test skipped, CRL not compiled in");
+            return;
+        }
+
+        TestPki pki = new TestPki();
+        KeyPair rootKeys = TestPki.newKeys();
+        KeyPair rsaKeys = TestPki.newRsaKeys();
+        KeyPair issuingKeys = TestPki.newKeys();
+        KeyPair leafKeys = TestPki.newKeys();
+        KeyPair signerKeys = TestPki.newKeys();
+
+        X509Certificate root = pki.issue("CN=Test Root", rootKeys, null, null,
+            true);
+        X509Certificate issuing = pki.issue("CN=Test Issuing CA", issuingKeys,
+            root, rootKeys, true);
+        X509Certificate leaf = pki.issue("CN=Test Leaf", leafKeys, issuing,
+            issuingKeys, false);
+        List<X509Certificate> path = Arrays.asList(leaf, issuing);
+
+        /* RSA trust anchors: one issues a CRL signer with the issuing CA's
+         * name, and the other has the root's name */
+        X509Certificate rsaRoot = pki.issue("CN=Test RSA Root", rsaKeys, null,
+            null, true);
+        X509Certificate signer = pki.issue("CN=Test Issuing CA", signerKeys,
+            rsaRoot, rsaKeys, true);
+        X509Certificate sameName = pki.issue("CN=Test Root", rsaKeys, null,
+            null, true);
+        List<Object> signerStore = Arrays.<Object>asList(signer,
+            pki.crl(root, rootKeys), pki.crl(rsaRoot, rsaKeys),
+            pki.crl(signer, signerKeys));
+        List<Object> sameNameStore = Arrays.<Object>asList(
+            pki.crl(sameName, rsaKeys), pki.crl(issuing, issuingKeys));
+
+        try {
+            Security.setProperty(property, "");
+            validatePath(path, signerStore, true, null, root, rsaRoot);
+            validatePath(path, sameNameStore, true, null, root, sameName);
+
+            Security.setProperty(property, "RSA keySize < 3072");
+            assertEquals(BasicReason.UNDETERMINED_REVOCATION_STATUS,
+                assertFailsAt(0, path, signerStore, true, null, root,
+                    rsaRoot).getReason());
+            assertEquals(BasicReason.UNDETERMINED_REVOCATION_STATUS,
+                assertFailsAt(1, path, sameNameStore, true, null, root,
+                    sameName).getReason());
+            assertEquals(BasicReason.ALGORITHM_CONSTRAINED,
+                assertFailsAt(-1, Arrays.asList(signer), null, false, null,
+                    rsaRoot).getReason());
+        } finally {
+            Security.setProperty(property,
+                (origProperty == null) ? "" : origProperty);
+        }
+    }
+
+    /**
+     * A CRL that native wolfSSL rejects, here a partitioned CRL, leaves the
+     * revocation status of certs from its issuer undetermined, even with a
+     * good CRL from that issuer loaded. wolfJCE ignores such a CRL from an
+     * issuer outside the path.
+     */
+    @Test
+    public void testCrlWithUnsupportedCriticalExtension() throws Exception {
+
+        if (!WolfCrypt.CrlEnabled()) {
+            System.out.println(
+                "Critical CRL extension test skipped, CRL not compiled in");
+            return;
+        }
+
+        TestPki pki = new TestPki();
+        KeyPair rootKeys = TestPki.newKeys();
+        KeyPair issuingKeys = TestPki.newKeys();
+        KeyPair leafKeys = TestPki.newKeys();
+        KeyPair storeCaKeys = TestPki.newKeys();
+
+        X509Certificate root = pki.issue("CN=Test Root", rootKeys, null, null,
+            true);
+        X509Certificate issuing = pki.issue("CN=Test Issuing CA", issuingKeys,
+            root, rootKeys, true);
+        X509Certificate leaf = pki.issue("CN=Test Leaf", leafKeys, issuing,
+            issuingKeys, false);
+        X509Certificate storeCa = pki.issue("CN=Test Store CA", storeCaKeys,
+            root, rootKeys, true);
+
+        /* Native wolfSSL before 5.9.2 ignores unknown critical extensions */
+        WolfSSLCertManager cm = new WolfSSLCertManager();
+        try {
+            cm.CertManagerLoadCA(root);
+            cm.CertManagerLoadCRL(pki.partitionedCrl(root, rootKeys, 1));
+            System.out.println("Critical CRL extension test skipped, " +
+                "native wolfSSL accepts unknown critical CRL extensions");
+            return;
+        } catch (WolfCryptException e) {
+            assertEquals(WolfCryptError.ASN_CRIT_EXT_E, e.getError());
+        } finally {
+            cm.free();
+        }
+
+        List<X509Certificate> path = Arrays.asList(leaf, issuing);
+        X509CRL rootCrl = pki.crl(root, rootKeys);
+        X509CRL issuingCrl = pki.crl(issuing, issuingKeys);
+
+        assertCause(assertFailsAt(0, path, Arrays.<Object>asList(rootCrl,
+            issuingCrl, pki.partitionedCrl(issuing, issuingKeys, 2)), true,
+            null, root), WolfCryptError.ASN_CRIT_EXT_E,
+                BasicReason.UNDETERMINED_REVOCATION_STATUS);
+
+        /* The CertStore CA verifies, but its CRL still never loads */
+        validatePath(path, Arrays.<Object>asList(storeCa, rootCrl, issuingCrl,
+            pki.partitionedCrl(storeCa, storeCaKeys, 1)), true, null, root);
+    }
+
+    /**
+     * A CRL signer is unusable when a revoked CA with its issuer's name
+     * loads in the same pass, in either CertStore order.
+     */
+    @Test
+    public void testCrlSignerBelowRevokedSameNameCa() throws Exception {
+
+        if (!WolfCrypt.CrlEnabled()) {
+            System.out.println(
+                "Same-name CA CRL signer test skipped, CRL not compiled in");
+            return;
+        }
+
+        TestPki pki = new TestPki();
+        KeyPair rootAKeys = TestPki.newKeys();
+        KeyPair rootBKeys = TestPki.newKeys();
+        KeyPair issuingKeys = TestPki.newKeys();
+        KeyPair leafKeys = TestPki.newKeys();
+        KeyPair rolloverKeys = TestPki.newKeys();
+        KeyPair signerKeys = TestPki.newKeys();
+
+        X509Certificate rootA = pki.issue("CN=Test Root A", rootAKeys, null,
+            null, true);
+        X509Certificate rootB = pki.issue("CN=Test Root B", rootBKeys, null,
+            null, true);
+        X509Certificate issuing = pki.issue("CN=Test Issuing CA", issuingKeys,
+            rootA, rootAKeys, true);
+        X509Certificate leaf = pki.issue("CN=Test Leaf", leafKeys, issuing,
+            issuingKeys, false);
+
+        /* CertStore only: a rollover CA with the name of root B, and a CRL
+         * signer with the issuing CA's name, both issued by root B */
+        X509Certificate rollover = pki.issue("CN=Test Root B", rolloverKeys,
+            rootB, rootBKeys, true);
+        X509Certificate signer = pki.issue("CN=Test Issuing CA", signerKeys,
+            rootB, rootBKeys, true);
+
+        /* Native holds the newer root B CRL, so both CAs verify */
+        List<Object> crls = Arrays.<Object>asList(pki.crl(rootA, rootAKeys),
+            pki.crl(rootB, rootBKeys, 1, rollover),
+            pki.crl(rootB, rootBKeys, 2), pki.crl(rollover, rolloverKeys),
+            pki.crl(signer, signerKeys));
+        List<X509Certificate> path = Arrays.asList(leaf, issuing);
+
+        for (List<X509Certificate> order : Arrays.asList(
+            Arrays.asList(rollover, signer), Arrays.asList(signer, rollover))) {
+            List<Object> store = new ArrayList<Object>(crls);
+            store.add(collectionStore(order.get(0)));
+            store.add(collectionStore(order.get(1)));
+            assertEquals("First CertStore CA: " +
+                order.get(0).getSubjectX500Principal(),
+                BasicReason.UNDETERMINED_REVOCATION_STATUS,
+                assertFailsAt(0, path, store, true, null, rootA, rootB)
+                    .getReason());
+        }
+    }
+
+    /**
+     * A CertStore CA signs no usable CRL when any verified CRL revokes it or
+     * a CA above it, whichever CRL native wolfSSL holds and whenever the
+     * revoking CRL loads.
+     */
+    @Test
+    public void testCrlSignerRevokedByCrlNotInEffect() throws Exception {
+
+        if (!WolfCrypt.CrlEnabled()) {
+            System.out.println(
+                "Revoked CRL signer test skipped, CRL not compiled in");
+            return;
+        }
+
+        TestPki pki = new TestPki();
+        KeyPair rootKeys = TestPki.newKeys();
+        KeyPair issuingKeys = TestPki.newKeys();
+        KeyPair leafKeys = TestPki.newKeys();
+        KeyPair signerKeys = TestPki.newKeys();
+        KeyPair rolloverKeys = TestPki.newKeys();
+        KeyPair storeCaKeys = TestPki.newKeys();
+
+        X509Certificate root = pki.issue("CN=Test Root", rootKeys, null, null,
+            true);
+        X509Certificate issuing = pki.issue("CN=Test Issuing CA", issuingKeys,
+            root, rootKeys, true);
+        X509Certificate leaf = pki.issue("CN=Test Leaf", leafKeys, issuing,
+            issuingKeys, false);
+
+        /* CertStore only: a CRL signer with the issuing CA's name, and a
+         * rollover CA with the root's name */
+        X509Certificate signer = pki.issue("CN=Test Issuing CA", signerKeys,
+            root, rootKeys, true);
+        X509Certificate rollover = pki.issue("CN=Test Root", rolloverKeys,
+            root, rootKeys, true);
+
+        List<X509Certificate> path = Arrays.asList(leaf, issuing);
+        X509CRL revokingCrl = pki.crl(root, rootKeys, 1, signer);
+        X509CRL newerCrl = pki.crl(root, rootKeys, 2);
+        X509CRL signerCrl = pki.crl(signer, signerKeys);
+
+        /* The newer root CRL replaces the revoking CRL */
+        assertEquals(BasicReason.UNDETERMINED_REVOCATION_STATUS,
+            assertFailsAt(0, path, Arrays.<Object>asList(signer, signerCrl,
+                collectionStore(revokingCrl), collectionStore(newerCrl)),
+                true, null, root).getReason());
+
+        /* Native rejects the older revoking CRL as a duplicate */
+        assertEquals(BasicReason.UNDETERMINED_REVOCATION_STATUS,
+            assertFailsAt(0, path, Arrays.<Object>asList(signer, signerCrl,
+                collectionStore(newerCrl), collectionStore(revokingCrl)),
+                true, null, root).getReason());
+
+        /* The rollover CA and its CRL load after the signer verifies */
+        assertEquals(BasicReason.UNDETERMINED_REVOCATION_STATUS,
+            assertFailsAt(0, path, Arrays.<Object>asList(rollover, signer,
+                pki.crl(root, rootKeys, 1),
+                pki.crl(rollover, rolloverKeys, 2, signer), signerCrl),
+                true, null, root).getReason());
+        validatePath(path, Arrays.<Object>asList(rollover, signer,
+            pki.crl(root, rootKeys, 1), pki.crl(rollover, rolloverKeys, 2),
+            signerCrl), true, null, root);
+
+        /* The revoking CRL loads when a rollover CA in the path verifies */
+        X509Certificate pathRollover = pki.issue("CN=Test Root",
+            rolloverKeys, root, rootKeys, true);
+        X509Certificate rolledIssuing = pki.issue("CN=Test Issuing CA",
+            issuingKeys, pathRollover, rolloverKeys, true);
+        X509Certificate rolledLeaf = pki.issue("CN=Test Leaf", leafKeys,
+            rolledIssuing, issuingKeys, false);
+        assertEquals(BasicReason.UNDETERMINED_REVOCATION_STATUS,
+            assertFailsAt(0, Arrays.asList(rolledLeaf, rolledIssuing,
+                pathRollover), Arrays.<Object>asList(signer,
+                pki.crl(root, rootKeys, 1),
+                pki.crl(pathRollover, rolloverKeys, 2, signer), signerCrl),
+                true, null, root).getReason());
+
+        /* A CRL that native does not hold revokes the CA above the signer */
+        X509Certificate storeCa = pki.issue("CN=Test Store CA", storeCaKeys,
+            root, rootKeys, true);
+        X509Certificate lowerSigner = pki.issue("CN=Test Issuing CA",
+            signerKeys, storeCa, storeCaKeys, true);
+        assertEquals(BasicReason.UNDETERMINED_REVOCATION_STATUS,
+            assertFailsAt(0, path, Arrays.<Object>asList(storeCa,
+                lowerSigner, pki.crl(root, rootKeys, 1, storeCa), newerCrl,
+                pki.crl(storeCa, storeCaKeys),
+                pki.crl(lowerSigner, signerKeys)), true, null, root)
+                .getReason());
+    }
+
+    /**
+     * wolfJCE skips an expired CRL and accepts a duplicate of a loaded CRL.
+     * Certificates from an issuer left with only an expired CRL still fail
+     * validation, even under a PREFER_CRLS checker with SOFT_FAIL.
+     */
+    @Test
+    public void testExpiredAndDuplicateCrls() throws Exception {
+
+        if (!WolfCrypt.CrlEnabled()) {
+            System.out.println(
+                "Expired and duplicate CRL test skipped, CRL not compiled in");
+            return;
+        }
+
+        TestPki pki = new TestPki();
+        KeyPair rootKeys = TestPki.newKeys();
+        KeyPair issuingKeys = TestPki.newKeys();
+        KeyPair leafKeys = TestPki.newKeys();
+        KeyPair otherKeys = TestPki.newKeys();
+
+        X509Certificate root = pki.issue("CN=Test Root", rootKeys, null, null,
+            true);
+        X509Certificate issuing = pki.issue("CN=Test Issuing CA", issuingKeys,
+            root, rootKeys, true);
+        X509Certificate leaf = pki.issue("CN=Test Leaf", leafKeys, issuing,
+            issuingKeys, false);
+        X509Certificate other = pki.issue("CN=Test Other Root", otherKeys,
+            null, null, true);
+
+        List<X509Certificate> path = Arrays.asList(leaf, issuing);
+        X509CRL rootCrl = pki.crl(root, rootKeys);
+        X509CRL issuingCrl = pki.crl(issuing, issuingKeys);
+
+        validatePath(path, Arrays.asList(rootCrl, issuingCrl,
+            pki.expiredCrl(root, rootKeys), pki.expiredCrl(other, otherKeys),
+            pki.crl(root, rootKeys)), true, null, root);
+
+        assertCause(assertFailsAt(1, path, Arrays.asList(
+            pki.expiredCrl(root, rootKeys), issuingCrl), true, null, root),
+            WolfCryptError.CRL_MISSING,
+                BasicReason.UNDETERMINED_REVOCATION_STATUS);
+        assertCause(assertFailsAt(1, path, Arrays.asList(
+            pki.expiredCrl(root, rootKeys)), true,
+            EnumSet.of(PKIXRevocationChecker.Option.PREFER_CRLS,
+                PKIXRevocationChecker.Option.SOFT_FAIL), root),
+            WolfCryptError.CRL_MISSING,
+                BasicReason.UNDETERMINED_REVOCATION_STATUS);
+    }
+
+    /**
+     * Native wolfSSL holds one CRL per issuer name. A revocation in either of
+     * two CRLs that carry the issuer's name must count, whichever one native
+     * holds, and a path that no CRL revokes must still validate when a
+     * rollover CA's newer CRL replaces the issuer's.
+     */
+    @Test
+    public void testSameNameCrlsFromTwoKeys() throws Exception {
+
+        if (!WolfCrypt.CrlEnabled()) {
+            System.out.println(
+                "Same-name CRL test skipped, CRL not compiled in");
+            return;
+        }
+
+        TestPki pki = new TestPki();
+        KeyPair rootKeys = TestPki.newKeys();
+        KeyPair issuingKeys = TestPki.newKeys();
+        KeyPair leafKeys = TestPki.newKeys();
+        KeyPair secondKeys = TestPki.newKeys();
+
+        X509Certificate root = pki.issue("CN=Test Root", rootKeys, null, null,
+            true);
+        X509Certificate issuing = pki.issue("CN=Test Issuing CA", issuingKeys,
+            root, rootKeys, true);
+        X509Certificate leaf = pki.issue("CN=Test Leaf", leafKeys, issuing,
+            issuingKeys, false);
+        X509CRL rootCrl = pki.crl(root, rootKeys);
+
+        /* A second CA with the issuing CA's name, certified by the root */
+        X509Certificate sameName = pki.issue("CN=Test Issuing CA",
+            secondKeys, root, rootKeys, true);
+
+        /* The revoking CRL is older, so native rejects it as a duplicate */
+        assertEquals(BasicReason.REVOKED, assertFailsAt(0,
+            Arrays.asList(leaf, issuing), Arrays.<Object>asList(sameName,
+                rootCrl, pki.crl(sameName, secondKeys, 2),
+                pki.crl(issuing, issuingKeys, 1, leaf)),
+            true, null, root).getReason());
+
+        /* The revoking CRL loads first, and a newer CRL replaces it */
+        assertEquals(BasicReason.REVOKED, assertFailsAt(0,
+            Arrays.asList(leaf, issuing), Arrays.<Object>asList(sameName,
+                rootCrl, pki.crl(sameName, secondKeys, 1, leaf),
+                pki.crl(issuing, issuingKeys, 2)),
+            true, null, root).getReason());
+
+        /* A rollover CA with the issuing CA's name, issued by that CA */
+        X509Certificate rollover = pki.issue("CN=Test Issuing CA",
+            secondKeys, issuing, issuingKeys, true);
+        X509Certificate rolloverLeaf = pki.issue("CN=Test Rollover Leaf",
+            leafKeys, rollover, secondKeys, false);
+        validatePath(Arrays.asList(rolloverLeaf, rollover, issuing),
+            Arrays.asList(rootCrl, pki.crl(issuing, issuingKeys, 1),
+                pki.crl(rollover, secondKeys, 2)), true, null, root);
+    }
+
+    /**
+     * A CertStore CRL signer that chains only through an intermediate in the
+     * path never loads. Its CRL stays unverified, so revocation status is
+     * undetermined.
+     */
+    @Test
+    public void testCrlSignerIssuedByPathIntermediate() throws Exception {
+
+        if (!WolfCrypt.CrlEnabled()) {
+            System.out.println(
+                "CRL signer under intermediate test skipped, CRL not " +
+                "compiled in");
+            return;
+        }
+
+        TestPki pki = new TestPki();
+        KeyPair rootKeys = TestPki.newKeys();
+        KeyPair issuingKeys = TestPki.newKeys();
+        KeyPair leafKeys = TestPki.newKeys();
+        KeyPair signerKeys = TestPki.newKeys();
+
+        X509Certificate root = pki.issue("CN=Test Root", rootKeys, null, null,
+            true);
+        X509Certificate issuing = pki.issue("CN=Test Issuing CA", issuingKeys,
+            root, rootKeys, true);
+        X509Certificate leaf = pki.issue("CN=Test Leaf", leafKeys, issuing,
+            issuingKeys, false);
+        X509Certificate signer = pki.issue("CN=Test Issuing CA", signerKeys,
+            issuing, issuingKeys, true);
+
+        assertEquals(BasicReason.UNDETERMINED_REVOCATION_STATUS,
+            assertFailsAt(0, Arrays.asList(leaf, issuing),
+                Arrays.<Object>asList(signer, pki.crl(root, rootKeys),
+                    pki.crl(issuing, issuingKeys),
+                    pki.crl(signer, signerKeys)),
+                true, null, root).getReason());
     }
 
     /**
@@ -946,6 +2604,39 @@ public class WolfCryptPKIXCertPathValidatorTest {
         public void check(Certificate cert, Collection<String> unresolved) {
             seen.add((X509Certificate)cert);
         }
+    }
+
+    /**
+     * A CertPathChecker sees a certificate only after the certificate
+     * verifies, so the checker never sees an untrusted CA or the
+     * certificates below it.
+     */
+    @Test
+    public void testCertPathCheckerSeesOnlyVerifiedCerts() throws Exception {
+
+        CertificateFactory certFactory =
+            CertificateFactory.getInstance("X.509");
+        X509Certificate anchored = certFromFile(certFactory, serverCertDer);
+        List<X509Certificate> certs = Arrays.asList(
+            certFromFile(certFactory, serverEccDer),
+            certFromFile(certFactory, caEccCertDer), anchored);
+
+        PKIXParameters params = new PKIXParameters(Collections.singleton(
+            new TrustAnchor(certFromFile(certFactory, caCertDer), null)));
+        params.setRevocationEnabled(false);
+
+        RecordingCertPathChecker recorder = new RecordingCertPathChecker();
+        params.addCertPathChecker(recorder);
+
+        try {
+            CertPathValidator.getInstance("PKIX", provider).validate(
+                certFactory.generateCertPath(certs), params);
+            fail("Path with untrusted CA validated");
+        } catch (CertPathValidatorException e) {
+            assertEquals("Unexpected failing cert index", 1, e.getIndex());
+        }
+
+        assertEquals(Arrays.asList(anchored), recorder.seen);
     }
 
     /**
@@ -2366,7 +4057,7 @@ public class WolfCryptPKIXCertPathValidatorTest {
 
     /**
      * PREFER_CRLS/NO_FALLBACK with revocation enabled and a CertStore that
-     * loads no matching CRL (loadedCount == 0) must fail closed.
+     * holds no matching CRL must fail closed.
      */
     @Test
     public void testPreferCrlsNoFallbackEmptyCertStoreFailsClosed()
@@ -2397,7 +4088,7 @@ public class WolfCryptPKIXCertPathValidatorTest {
         PKIXParameters params = new PKIXParameters(store);
         params.setRevocationEnabled(true);
         params.addCertPathChecker(rc);
-        /* Non-empty store list holding no matching CRL drives loadedCount 0 */
+        /* Non-empty store list holding no matching CRL */
         List<CertStore> certStores = new ArrayList<>();
         certStores.add(CertStore.getInstance("Collection",
             new CollectionCertStoreParameters(new HashSet<CRL>())));
