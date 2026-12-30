@@ -29,6 +29,7 @@ import org.junit.runner.Description;
 
 import java.util.ArrayList;
 import java.math.BigInteger;
+import java.util.Arrays;
 import java.security.InvalidKeyException;
 import java.security.Key;
 import java.security.KeyFactory;
@@ -40,6 +41,9 @@ import java.security.Provider;
 import java.security.PublicKey;
 import java.security.Security;
 import java.security.Signature;
+import java.security.spec.ECFieldF2m;
+import java.security.spec.ECFieldFp;
+import java.security.spec.EllipticCurve;
 import java.security.spec.ECGenParameterSpec;
 import java.security.spec.ECParameterSpec;
 import java.security.spec.ECPoint;
@@ -768,6 +772,50 @@ public class WolfCryptECKeyFactoryTest {
 
         } catch (InvalidKeySpecException e) {
             /* Expected */
+        }
+    }
+
+    /**
+     * A key spec whose curve native wolfSSL does not support, a binary
+     * field curve or an unknown prime field curve, fails with
+     * InvalidKeySpecException.
+     */
+    @Test
+    public void testUnsupportedCurveKeySpecs() throws Exception {
+
+        if (!FeatureDetect.EccEnabled()) {
+            return;
+        }
+
+        KeyFactory kf = KeyFactory.getInstance("EC", "wolfJCE");
+        ECParameterSpec binary = new ECParameterSpec(
+            new EllipticCurve(new ECFieldF2m(163, new int[] { 7, 6, 3 }),
+                BigInteger.ONE, BigInteger.ONE),
+            new ECPoint(BigInteger.ONE, BigInteger.ONE),
+            BigInteger.valueOf(101), 1);
+        ECParameterSpec unknown = new ECParameterSpec(
+            new EllipticCurve(new ECFieldFp(BigInteger.valueOf(23)),
+                BigInteger.ONE, BigInteger.ONE),
+            new ECPoint(BigInteger.valueOf(3), BigInteger.valueOf(10)),
+            BigInteger.valueOf(7), 4);
+
+        for (ECParameterSpec spec : Arrays.asList(binary, unknown)) {
+            try {
+                kf.generatePrivate(new ECPrivateKeySpec(BigInteger.ONE, spec));
+                fail("Unsupported curve accepted for ECPrivateKeySpec");
+
+            } catch (InvalidKeySpecException e) {
+                /* Expected */
+            }
+
+            try {
+                kf.generatePublic(
+                    new ECPublicKeySpec(spec.getGenerator(), spec));
+                fail("Unsupported curve accepted for ECPublicKeySpec");
+
+            } catch (InvalidKeySpecException e) {
+                /* Expected */
+            }
         }
     }
 
