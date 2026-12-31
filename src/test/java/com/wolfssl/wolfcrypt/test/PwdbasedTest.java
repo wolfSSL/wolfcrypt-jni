@@ -23,6 +23,15 @@ package com.wolfssl.wolfcrypt.test;
 
 import static org.junit.Assert.*;
 
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+
 import org.junit.Assume;
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -221,6 +230,62 @@ public class PwdbasedTest {
                 assertEquals("kLen " + kLen + " must map to BAD_FUNC_ARG",
                     WolfCryptError.BAD_FUNC_ARG, e.getError());
             }
+        }
+    }
+
+    /**
+     * PBKDF2 and PKCS12 PBKDF called concurrently from many threads must each
+     * derive the same key as a single threaded call.
+     */
+    @Test
+    public void testThreadedPbkdf() throws Exception {
+
+        Assume.assumeTrue("PBKDF2 not compiled in native wolfSSL",
+            FeatureDetect.Pbkdf2Enabled());
+        Assume.assumeTrue("SHA-256 not compiled in native wolfSSL",
+            FeatureDetect.Sha256Enabled());
+
+        final int numThreads = 16;
+        final boolean pkcs12 = FeatureDetect.Pkcs12PbkdfEnabled();
+        final byte[] salt = new byte[16];
+        final CountDownLatch start = new CountDownLatch(1);
+        List<Future<Void>> futures = new ArrayList<>();
+        ExecutorService service = Executors.newFixedThreadPool(numThreads);
+
+        try {
+            /* Distinct password per thread, expected keys derived serially */
+            for (int i = 0; i < numThreads; i++) {
+                final byte[] pass = makePassword();
+                pass[0] = (byte)i;
+                final byte[] pbkdf2Key = Pwdbased.PBKDF2(pass, salt, 1000, 32,
+                    WolfCrypt.WC_HASH_TYPE_SHA256);
+                final byte[] pkcs12Key = pkcs12 ? Pwdbased.PKCS12_PBKDF(pass,
+                    salt, 100, 24, WolfCrypt.WC_HASH_TYPE_SHA256, 1) : null;
+
+                futures.add(service.submit(new Callable<Void>() {
+                    @Override public Void call() throws Exception {
+                        start.await();
+                        for (int j = 0; j < 5; j++) {
+                            assertArrayEquals(pbkdf2Key, Pwdbased.PBKDF2(pass,
+                                salt, 1000, 32, WolfCrypt.WC_HASH_TYPE_SHA256));
+                            if (pkcs12) {
+                                assertArrayEquals(pkcs12Key,
+                                    Pwdbased.PKCS12_PBKDF(pass, salt, 100, 24,
+                                    WolfCrypt.WC_HASH_TYPE_SHA256, 1));
+                            }
+                        }
+                        return null;
+                    }
+                }));
+            }
+
+            /* Release all threads at once */
+            start.countDown();
+            for (Future<Void> f : futures) {
+                f.get(120, TimeUnit.SECONDS);
+            }
+        } finally {
+            service.shutdownNow();
         }
     }
 }
