@@ -213,12 +213,25 @@ public class MlDsa extends NativeStruct {
             if (state == WolfCryptState.UNINITIALIZED) {
                 synchronized (pointerLock) {
                     initNativeStruct();
-                    wc_dilithium_init();
+                    try {
+                        wc_dilithium_init();
+                    }
+                    catch (Throwable e) {
+                        super.releaseNativeStruct();
+                        throw e;
+                    }
                     /* Skip set_level when constructed via no-arg constructor.
                      * Native wc_Dilithium_PublicKeyDecode / PrivateKeyDecode
                      * will auto detects the level on import later. */
                     if (this.level != LEVEL_UNSET) {
-                        wc_dilithium_set_level(this.level);
+                        try {
+                            wc_dilithium_set_level(this.level);
+                        }
+                        catch (Throwable e) {
+                            wc_dilithium_free();
+                            super.releaseNativeStruct();
+                            throw e;
+                        }
                     }
                 }
                 state = WolfCryptState.INITIALIZED;

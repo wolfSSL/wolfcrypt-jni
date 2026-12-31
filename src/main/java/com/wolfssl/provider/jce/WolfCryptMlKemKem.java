@@ -207,6 +207,9 @@ public class WolfCryptMlKemKem implements KEMSpi {
                 }
 
             } catch (IllegalArgumentException e) {
+                if (expanded != null) {
+                    Arrays.fill(expanded, (byte)0);
+                }
                 throw new InvalidKeyException(
                     "Invalid ML-KEM private key: " + e.getMessage(), e);
 
@@ -225,7 +228,13 @@ public class WolfCryptMlKemKem implements KEMSpi {
         if (expanded == null) {
             throw new InvalidKeyException("ML-KEM private key is unavailable");
         }
-        checkRequiredLevel(level);
+
+        try {
+            checkRequiredLevel(level);
+        } catch (InvalidKeyException e) {
+            Arrays.fill(expanded, (byte)0);
+            throw e;
+        }
 
         return new WolfCryptMlKemDecapsulator(level, expanded);
     }

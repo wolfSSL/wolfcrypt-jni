@@ -426,5 +426,15 @@ public class WolfCryptMlKemKemTest {
         } catch (InvocationTargetException e) {
             assertTrue(e.getCause() instanceof InvalidKeyException);
         }
+
+        try {
+            newDecapsulator(kem512, kp768.getPrivate());
+            fail("Expected InvalidKeyException");
+        } catch (InvocationTargetException e) {
+            assertTrue(e.getCause() instanceof InvalidKeyException);
+        }
+
+        /* Rejection must not wipe the caller's key */
+        roundTrip(kp768, "wolfJCE", "wolfJCE");
     }
 }
